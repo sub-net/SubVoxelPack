@@ -273,7 +273,7 @@ fn smooth_vertex(
 
 fn compute_vertex_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut nrms = vec![[0.0_f32; 3]; positions.len()];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let a = positions[tri[0] as usize];
         let b = positions[tri[1] as usize];
         let c = positions[tri[2] as usize];
@@ -319,12 +319,24 @@ pub fn extract_greedy_mesh(
     let mut raw_quads = 0usize;
     let mut emitted_quads = 0usize;
 
+    let mut mask = Vec::new();
+    let mut rows = Vec::new();
+    let mut faces = Vec::new();
     for idx in indices_to_visit {
         let tile = Tile::new(grid, idx)?;
         let edge = tile.edge;
         let [ox, oy, oz] =
             core::array::from_fn(|k| grid.origin_xyz_m[k] + tile.base[k] as f32 * vs);
         let is_occ = |x, y, z| tile.sample([x, y, z]) != 0;
+        let n = edge + 2;
+        rows.clear();
+        rows.extend(
+            tile.cells
+                .chunks_exact(n)
+                .map(|row| crate::simd::occupancy(&row[1..=edge])),
+        );
+        mask.resize(edge * edge, (0u8, 0u8));
+        faces.resize(edge * edge, 0u64);
         // Sweep 6 faces: `(axis, sign)`.
         for axis in 0..3usize {
             let u = (axis + 1) % 3;
@@ -332,25 +344,85 @@ pub fn extract_greedy_mesh(
             for &sign in &[-1isize, 1isize] {
                 let mut nrm = [0.0_f32; 3];
                 nrm[axis] = sign as f32;
-                let mut mask = vec![(0u8, 0u8); edge * edge]; // (mat_id, packed_4corner_ao)
-
+                // Pack exposed X positions first. Scatter only visible bits into
+                // the cyclic (d,v,u) layout required by the rectangle merger.
+                faces.fill(0);
+                for z in 0..edge {
+                    if axis == 0 && edge >= 8 {
+                        let start = (z + 1) * n + 1;
+                        for base in (0..edge).step_by(8) {
+                            let visible = core::array::from_fn(|i| {
+                                let r = start + base + i;
+                                let row = rows[r];
+                                let near = if sign < 0 {
+                                    (row << 1) | u64::from(tile.cells[r * n] != 0)
+                                } else {
+                                    (row >> 1)
+                                        | (u64::from(tile.cells[r * n + edge + 1] != 0)
+                                            << (edge - 1))
+                                };
+                                row & !near
+                            });
+                            let mut active = visible.iter().fold(0u64, |acc, &v| acc | v);
+                            if active == 0 {
+                                continue;
+                            }
+                            let cols = crate::simd::columns(&visible);
+                            while active != 0 {
+                                let x = active.trailing_zeros() as usize;
+                                active &= active - 1;
+                                faces[x * edge + z] |= u64::from(cols[x]) << base;
+                            }
+                        }
+                        continue;
+                    }
+                    for y in 0..edge {
+                        let r = (z + 1) * n + y + 1;
+                        let row = rows[r];
+                        if row == 0 {
+                            continue;
+                        }
+                        let near = match (axis, sign) {
+                            (0, -1) => (row << 1) | u64::from(tile.cells[r * n] != 0),
+                            (0, _) => {
+                                (row >> 1)
+                                    | (u64::from(tile.cells[r * n + edge + 1] != 0) << (edge - 1))
+                            }
+                            (1, -1) => rows[r - 1],
+                            (1, _) => rows[r + 1],
+                            (_, -1) => rows[r - n],
+                            _ => rows[r + n],
+                        };
+                        let mut visible = row & !near;
+                        if axis == 2 {
+                            faces[z * edge + y] = visible;
+                            continue;
+                        }
+                        while visible != 0 {
+                            let x = visible.trailing_zeros() as usize;
+                            visible &= visible - 1;
+                            if axis == 0 {
+                                faces[x * edge + z] |= 1 << y;
+                            } else {
+                                faces[y * edge + x] |= 1 << z;
+                            }
+                        }
+                    }
+                }
                 for d in 0..edge {
-                    mask.fill((0, 0));
-                    for j in 0..edge {
-                        for i in 0..edge {
+                    let plane_rows = &mut faces[d * edge..(d + 1) * edge];
+                    for (j, &row) in plane_rows.iter().enumerate() {
+                        let mut bits = row;
+                        while bits != 0 {
+                            let i = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
                             let mut p = [0isize; 3];
                             p[axis] = d as isize;
                             p[u] = i as isize;
                             p[v] = j as isize;
                             let mat = tile.sample(p);
-                            if mat == 0 {
-                                continue;
-                            }
                             let mut np = p;
                             np[axis] += sign;
-                            if is_occ(np[0], np[1], np[2]) {
-                                continue;
-                            }
                             raw_quads += 1;
                             let packed_ao = if opts.compute_ao {
                                 pack_face_ao(np, u, v, &is_occ)
@@ -362,38 +434,27 @@ pub fn extract_greedy_mesh(
                     }
 
                     // 2D greedy rectangle merge over `(mat, packed_ao)`.
-                    let mut used = vec![false; edge * edge];
                     for j in 0..edge {
-                        let mut i = 0usize;
-                        while i < edge {
+                        while plane_rows[j] != 0 {
+                            let i = plane_rows[j].trailing_zeros() as usize;
                             let key = mask[j * edge + i];
-                            if key.0 == 0 || used[j * edge + i] {
-                                i += 1;
-                                continue;
-                            }
-                            let mut w = 1usize;
-                            while i + w < edge
-                                && !used[j * edge + i + w]
-                                && mask[j * edge + i + w] == key
-                            {
+                            let run = (plane_rows[j] >> i).trailing_ones() as usize;
+                            let mut w = 1;
+                            while w < run && mask[j * edge + i + w] == key {
                                 w += 1;
                             }
-                            let mut h = 1usize;
-                            'grow: while j + h < edge {
-                                for k in 0..w {
-                                    let idx = (j + h) * edge + i + k;
-                                    if used[idx] || mask[idx] != key {
-                                        break 'grow;
-                                    }
+                            let rect = (u64::MAX >> (64 - w)) << i;
+                            let mut h = 1;
+                            while j + h < edge && plane_rows[j + h] & rect == rect {
+                                let start = (j + h) * edge + i;
+                                if !mask[start..start + w].iter().all(|&k| k == key) {
+                                    break;
                                 }
                                 h += 1;
                             }
-                            for dj in 0..h {
-                                for di in 0..w {
-                                    used[(j + dj) * edge + i + di] = true;
-                                }
+                            for row in &mut plane_rows[j..j + h] {
+                                *row &= !rect;
                             }
-
                             let plane = if sign > 0 { d + 1 } else { d } as f32;
                             let mut p0 = [0.0_f32; 3];
                             let mut p1 = [0.0_f32; 3];
@@ -451,7 +512,6 @@ pub fn extract_greedy_mesh(
                                 ]);
                             }
                             emitted_quads += 1;
-                            i += w;
                         }
                     }
                 }

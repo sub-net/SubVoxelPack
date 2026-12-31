@@ -221,3 +221,27 @@ fn gwn_preserves_sub_ulp_samples_and_rejects_bad_limits() {
         assert_eq!(d[2 * 1024 + 4 * 32 + x], u8::from((1..9).contains(&x)));
     }
 }
+
+#[test]
+fn signed_scanlines_across_bricks_match_point_queries() {
+    let (mut p, t) = unit_cube_mesh();
+    for v in &mut p {
+        v[0] *= 6.;
+        v[1] *= 0.5;
+    }
+    let mesh = AntipodalGwnMesh::from_indexed(&p, &t, 1e-4);
+    let g = mesh
+        .voxelize_solid(0.125, 0.5, &Default::default())
+        .unwrap();
+    assert_eq!(g.bricks.len(), 2);
+    for (i, b) in g.bricks.iter().enumerate() {
+        let d = decode_brick_exact(&g, i).unwrap();
+        for (j, &v) in d.iter().enumerate() {
+            let c = [j % 32, (j / 32) % 32, j / 1024];
+            let q = core::array::from_fn(|k| {
+                g.origin_xyz_m[k] + (f32::from(b.coord[k]) * 32. + c[k] as f32 + 0.5) * 0.125
+            });
+            assert_eq!(v, u8::from(mesh.winding_number(q) >= 0.5));
+        }
+    }
+}

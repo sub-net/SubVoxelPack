@@ -1,7 +1,7 @@
 //! Antipodal Generalized Winding Number (GWN) solid voxelization (`arxiv:2605.01536`).
 //!
-//! Combines exact signed `+X` ray-triangle intersections with the closed-form unit-sphere
-//! boundary-edge solid-angle integral divided by `4 * pi` over open boundary edges.
+//! Closed meshes use signed +X intersections. Open meshes use the complete
+//! triangle solid-angle sum, preserving triangle order even in SIMD packets.
 
 use alloc::vec::Vec;
 use core::f64::consts::PI;
@@ -49,14 +49,51 @@ fn max3(a: DVec3, b: DVec3) -> DVec3 {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
 }
 
+// Median-split YZ bounds, flattened in preorder. A miss skips the subtree.
+#[derive(Clone, Debug)]
+struct Bounds {
+    lo: DVec3,
+    hi: DVec3,
+    skip: usize,
+    range: core::ops::Range<usize>,
+}
+
+fn build_bvh(nodes: &mut Vec<Bounds>, tris: &mut [[DVec3; 3]], base: usize) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &p in tris.iter().flatten() {
+        lo = min3(lo, p);
+        hi = max3(hi, p);
+    }
+    let index = nodes.len();
+    nodes.push(Bounds {
+        lo,
+        hi,
+        skip: 0,
+        range: base..base + tris.len(),
+    });
+    if tris.len() > 8 {
+        let axis = if hi[1] - lo[1] >= hi[2] - lo[2] { 1 } else { 2 };
+        let mid = tris.len() / 2;
+        let key = |t: &[DVec3; 3]| t[0][axis] + t[1][axis] + t[2][axis];
+        tris.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
+        let (left, right) = tris.split_at_mut(mid);
+        nodes[index].range = 0..0;
+        build_bvh(nodes, left, base);
+        build_bvh(nodes, right, base + mid);
+    }
+    nodes[index].skip = nodes.len();
+}
+
+pub(crate) type Packet = [[[f64; 8]; 3]; 3];
+
 /// Preprocessed triangle mesh for Antipodal Generalized Winding Number queries.
 #[derive(Clone, Debug)]
 pub struct AntipodalGwnMesh {
     tris: Vec<[DVec3; 3]>,
-    /// Net-directed open boundary edges `(a, b, multiplicity)` (`multiplicity > 0`).
-    boundary_edges: Vec<(DVec3, DVec3, i32)>,
-    /// Conservative `(midpoint, half_length)` per boundary edge.
-    edge_bounds: Vec<(DVec3, f64)>,
+    open_edges: usize,
+    bvh: Vec<Bounds>,
+    packets: Vec<Packet>,
     bmin: DVec3,
     bmax: DVec3,
 }
@@ -75,7 +112,7 @@ impl AntipodalGwnMesh {
         };
 
         let mut kept = Vec::with_capacity(tris.len());
-        type RawEdge = (([i64; 3], [i64; 3]), i32, DVec3, DVec3);
+        type RawEdge = (([i64; 3], [i64; 3]), i32);
         let mut raw_edges: Vec<RawEdge> = Vec::with_capacity(tris.len() * 3);
         let mut bmin = [f64::INFINITY; 3];
         let mut bmax = [f64::NEG_INFINITY; 3];
@@ -119,52 +156,45 @@ impl AntipodalGwnMesh {
                     continue;
                 }
                 if q0 < q1 {
-                    raw_edges.push(((q0, q1), 1, p0, p1));
+                    raw_edges.push(((q0, q1), 1));
                 } else {
-                    raw_edges.push(((q1, q0), -1, p1, p0));
+                    raw_edges.push(((q1, q0), -1));
                 }
             }
         }
 
         // Deterministic `#![no_std]` edge cancellation via sort instead of HashMap.
         raw_edges.sort_unstable_by_key(|e| e.0);
-        let mut boundary_edges = Vec::new();
-        let mut edge_bounds = Vec::new();
+        let mut open_edges = 0;
         let mut i = 0;
         while i < raw_edges.len() {
             let key = raw_edges[i].0;
             let mut mult = raw_edges[i].1;
-            let p0 = raw_edges[i].2;
-            let p1 = raw_edges[i].3;
+
             let mut j = i + 1;
             while j < raw_edges.len() && raw_edges[j].0 == key {
                 mult += raw_edges[j].1;
                 j += 1;
             }
-            if mult != 0 {
-                let (a, b, m) = if mult > 0 {
-                    (p0, p1, mult)
-                } else {
-                    (p1, p0, -mult)
-                };
-                let mid = [
-                    (a[0] + b[0]) * 0.5,
-                    (a[1] + b[1]) * 0.5,
-                    (a[2] + b[2]) * 0.5,
-                ];
-                let half = norm(sub(b, a)) * 0.5;
-                if half > 1e-12 {
-                    boundary_edges.push((a, b, m));
-                    edge_bounds.push((mid, half));
-                }
-            }
+            open_edges += usize::from(mult != 0);
             i = j;
         }
-
+        let mut bvh = Vec::new();
+        let mut packets = Vec::new();
+        if open_edges == 0 {
+            build_bvh(&mut bvh, &mut kept, 0);
+        } else {
+            for tris in kept.as_chunks::<8>().0 {
+                packets.push(core::array::from_fn(|v| {
+                    core::array::from_fn(|k| core::array::from_fn(|i| tris[i][v][k]))
+                }));
+            }
+        }
         Self {
             tris: kept,
-            boundary_edges,
-            edge_bounds,
+            open_edges,
+            bvh,
+            packets,
             bmin,
             bmax,
         }
@@ -187,7 +217,7 @@ impl AntipodalGwnMesh {
 
     /// Number of uncancelled open boundary edges. Zero for closed watertight oriented meshes.
     pub fn open_boundary_edge_count(&self) -> usize {
-        self.boundary_edges.len()
+        self.open_edges
     }
 
     /// Axis-aligned mesh bounds `(min, max)` in metres.
@@ -206,30 +236,48 @@ impl AntipodalGwnMesh {
         )
     }
 
-    /// Evaluate the exact 3D generalized winding number at point `p` using the Antipodal
-    /// decomposition (ray-surface signed crossing count + boundary solid-angle integral).
+    /// Signed winding at a point in the input coordinate system.
     pub fn winding_number(&self, p: [f32; 3]) -> f32 {
-        let q = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
-        self.winding_f64(q) as f32
+        self.winding_f64(p.map(f64::from)) as f32
+    }
+
+    fn crossings(&self, y: f64, z: f64, mut hit: impl FnMut(f64, i32)) {
+        let y = y + 1.37e-11;
+        let z = z + 2.93e-11;
+        let mut i = 0;
+        while i < self.bvh.len() {
+            let node = &self.bvh[i];
+            if y < node.lo[1] || y > node.hi[1] || z < node.lo[2] || z > node.hi[2] {
+                i = node.skip;
+                continue;
+            }
+            for &[a, b, c] in &self.tris[node.range.clone()] {
+                if let Some((x, sign)) = intersection(y, z, a, b, c) {
+                    hit(x, sign);
+                }
+            }
+            i += 1;
+        }
     }
 
     fn winding_f64(&self, q: DVec3) -> f64 {
-        let mut w = 0.0_f64;
-
-        if self.boundary_edges.is_empty() {
-            // Fast watertight path: signed crossings along `+X` (zero solid-angle trig needed).
-            let mut crossings = 0i32;
-            for &[a, b, c] in &self.tris {
-                crossings += signed_xpos_hit(q, a, b, c);
+        if self.open_edges == 0 {
+            let mut winding = 0;
+            self.crossings(q[1], q[2], |x, sign| {
+                if x > q[0] {
+                    winding += sign;
+                }
+            });
+            return f64::from(winding);
+        }
+        let mut w = 0.;
+        for packet in &self.packets {
+            for angle in crate::simd::solid_angles(packet, q) {
+                w += angle * INV_4PI;
             }
-            w = f64::from(crossings);
-        } else {
-            // General exact Van Oosterom-Strackee solid-angle sum guarantees arbitrary open-shell
-            // exactness without ray-grazing singularities on open seams.
-            for &[a, b, c] in &self.tris {
-                w += triangle_solid_angle(q, a, b, c) * INV_4PI;
-            }
-            let _ = &self.edge_bounds;
+        }
+        for &[a, b, c] in &self.tris[self.packets.len() * 8..] {
+            w += triangle_solid_angle(q, a, b, c) * INV_4PI;
         }
         w
     }
@@ -277,54 +325,58 @@ impl AntipodalGwnMesh {
         {
             return Err(VoxelError::LimitExceeded);
         }
-        let bdims = [
-            dims[0].div_ceil(opts.brick_edge as u32) as i16,
-            dims[1].div_ceil(opts.brick_edge as u32) as i16,
-            dims[2].div_ceil(opts.brick_edge as u32) as i16,
-        ];
-
-        let mut bricks_out: Vec<([i16; 3], Vec<u8>)> = Vec::new();
-        for bz in 0..bdims[2] {
-            for by in 0..bdims[1] {
-                for bx in 0..bdims[0] {
-                    let mut buf = alloc::vec![0u8; brick_vol];
-                    let mut any = false;
-                    let gx0 = bx as usize * edge;
-                    let gy0 = by as usize * edge;
-                    let gz0 = bz as usize * edge;
-                    for lz in 0..edge {
-                        let vz = gz0 + lz;
-                        if vz >= dims[2] as usize {
-                            break;
-                        }
-                        let pz = min_p[2] + (vz as f64 + 0.5) * vs;
-                        for ly in 0..edge {
-                            let vy = gy0 + ly;
-                            if vy >= dims[1] as usize {
-                                break;
+        let [nx, ny, nz] = dims.map(|v| v as usize);
+        let mut bricks_out = Vec::new();
+        let mut hits = Vec::new();
+        let mut buffers = alloc::vec![Vec::<u8>::new();count[0] as usize];
+        // Collect intersections once per full X scanline, across brick boundaries.
+        for bz in 0..count[2] as usize {
+            for by in 0..count[1] as usize {
+                for z in bz * edge..nz.min((bz + 1) * edge) {
+                    let pz = min_p[2] + (z as f64 + 0.5) * vs;
+                    for y in by * edge..ny.min((by + 1) * edge) {
+                        let py = min_p[1] + (y as f64 + 0.5) * vs;
+                        let mut winding = 0;
+                        hits.clear();
+                        if self.open_edges == 0 {
+                            self.crossings(py, pz, |x, sign| {
+                                hits.push((x, sign));
+                                winding += sign;
+                            });
+                            if hits.is_empty() && thr > 0. {
+                                continue;
                             }
-                            let py = min_p[1] + (vy as f64 + 0.5) * vs;
-                            for lx in 0..edge {
-                                let vx = gx0 + lx;
-                                if vx >= dims[0] as usize {
-                                    break;
+                            hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        }
+                        let mut iter = hits.iter().peekable();
+                        let offset = ((z % edge) * edge + y % edge) * edge;
+                        for x in 0..nx {
+                            let px = min_p[0] + (x as f64 + 0.5) * vs;
+                            let w = if self.open_edges == 0 {
+                                while iter.peek().is_some_and(|h| h.0 <= px) {
+                                    winding -= iter.next().unwrap().1;
                                 }
-                                let px = min_p[0] + (vx as f64 + 0.5) * vs;
-                                let w = self.winding_f64([px, py, pz]);
-                                if w >= thr {
-                                    buf[(lz * edge + ly) * edge + lx] = mat_u8;
-                                    any = true;
+                                f64::from(winding)
+                            } else {
+                                self.winding_f64([px, py, pz])
+                            };
+                            if w >= thr {
+                                let buf = &mut buffers[x / edge];
+                                if buf.is_empty() {
+                                    buf.resize(brick_vol, 0);
                                 }
+                                buf[offset + x % edge] = mat_u8;
                             }
                         }
                     }
-                    if any {
-                        bricks_out.push(([bx, by, bz], buf));
+                }
+                for (bx, buf) in buffers.iter_mut().enumerate() {
+                    if !buf.is_empty() {
+                        bricks_out.push(([bx as i16, by as i16, bz as i16], core::mem::take(buf)));
                     }
                 }
             }
         }
-
         let origin = [min_p[0] as f32, min_p[1] as f32, min_p[2] as f32];
 
         build_grid_from_dense_bricks(
@@ -339,11 +391,7 @@ impl AntipodalGwnMesh {
     }
 }
 
-/// Signed `+X` ray-triangle intersection count (`+1`, `-1`, or `0`) using perturbed Y/Z tie-break.
-fn signed_xpos_hit(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> i32 {
-    // Deterministic tiny vertical offset breaks edge/vertex grazing without biasing interior hits.
-    let py = p[1] + 1.37e-11;
-    let pz = p[2] + 2.93e-11;
+fn intersection(py: f64, pz: f64, a: DVec3, b: DVec3, c: DVec3) -> Option<(f64, i32)> {
     let ay = a[1] - py;
     let az = a[2] - pz;
     let by = b[1] - py;
@@ -356,27 +404,16 @@ fn signed_xpos_hit(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> i32 {
     let d2 = ay * bz - az * by;
     let pos = (d0 >= 0.0) && (d1 >= 0.0) && (d2 >= 0.0);
     let neg = (d0 <= 0.0) && (d1 <= 0.0) && (d2 <= 0.0);
-    if !pos && !neg {
-        return 0;
-    }
     let denom = d0 + d1 + d2;
-    if denom.abs() <= 1e-18 {
-        return 0;
+    if (!pos && !neg) || denom.abs() <= 1e-18 {
+        return None;
     }
-    let x_hit = (d0 * a[0] + d1 * b[0] + d2 * c[0]) / denom;
-    if x_hit > p[0] {
-        if denom > 0.0 {
-            1
-        } else {
-            -1
-        }
-    } else {
-        0
-    }
+    let x = (d0 * a[0] + d1 * b[0] + d2 * c[0]) / denom;
+    Some((x, if denom > 0. { 1 } else { -1 }))
 }
 
 /// Exact Van Oosterom-Strackee signed solid angle of triangle `(a, b, c)` viewed from `p`.
-fn triangle_solid_angle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
+pub(crate) fn triangle_solid_angle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
     let va = sub(a, p);
     let vb = sub(b, p);
     let vc = sub(c, p);

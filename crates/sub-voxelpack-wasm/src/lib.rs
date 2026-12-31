@@ -27,13 +27,11 @@ pub fn mesh_greedy_buffers(bytes: &[u8]) -> Result<Vec<f32>, JsValue> {
     let g = decode_svp1(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let m = extract_greedy_mesh(&g, &GreedyMeshOptions::default())
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let mut flat = Vec::with_capacity(m.positions.len() * 3);
-    for p in m.positions {
-        flat.extend_from_slice(&p);
-    }
-    Ok(flat)
+    Ok(m.positions.into_flattened())
 }
 
+/// Expand PaletteU8 samples at the selected LOD. Unsupported wire channels
+/// fail during SVP1 validation, before interpreting any attribute bytes.
 #[wasm_bindgen]
 pub fn decode_brick_rgba(bytes: &[u8], brick_idx: u32) -> Result<Vec<u8>, JsValue> {
     let g = decode_svp1(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;

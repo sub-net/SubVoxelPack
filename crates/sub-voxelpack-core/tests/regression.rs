@@ -174,7 +174,7 @@ fn reject_invalid_children_and_attribute_counts() {
 fn check_closed(m: &IndexedMesh, quads: usize) {
     assert_eq!(m.emitted_quads, quads);
     let mut edges = std::collections::BTreeMap::new();
-    for tri in m.indices.chunks_exact(3) {
+    for tri in m.indices.as_chunks::<3>().0 {
         for i in 0..3 {
             let (a, b) = (tri[i], tri[(i + 1) % 3]);
             *edges.entry((a, b)).or_insert(0) += 1;
@@ -263,4 +263,30 @@ fn signed_brick_seam_and_world_axes() {
     )
     .unwrap();
     assert!(lod.positions.contains(&[3., 22., 9.]));
+}
+
+#[test]
+fn rejects_broken_split_offsets_and_word_lengths() {
+    let data: Vec<_> = (0..2000).map(|i| (i % 2) as u8).collect();
+    let wire = encode_recoil_rans(&data, 256);
+    let at = 8 + 2 * 3 + 16;
+    let count = u16::from_le_bytes(wire[6..8].try_into().unwrap()) as usize;
+    for offset in [at + 4, at + 24 * count] {
+        let mut bad = wire.clone();
+        bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_recoil_rans(&bad, data.len()),
+            Err(VoxelError::MalformedRans)
+        );
+    }
+}
+
+#[test]
+fn rejects_inconsistent_leaf_masks() {
+    let g = grid();
+    let mut bytes = encode_svp1(&g, &Default::default()).unwrap();
+    let off = 104 + 20 + g.palette.len() * 8 + g.dag_nodes.len() * 12;
+    bytes[off] ^= 1;
+    seal(&mut bytes);
+    assert_eq!(decode_svp1(&bytes), Err(VoxelError::InvalidNodeRef));
 }

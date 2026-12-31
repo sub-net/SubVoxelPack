@@ -148,7 +148,9 @@ fn pack_scene(grid: &VoxelGrid, limit: usize) -> Result<(Vec<u32>, u32), VoxelEr
         scene[at + 3] = scene.len() as u32;
         scene.extend(
             dense
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
         );
     }
@@ -302,4 +304,20 @@ impl BrickRaymarcher {
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(cam.width.div_ceil(8), cam.height.div_ceil(8), 1);
     }
+}
+
+/// Number of storage bytes required by the packed LOD0 scene on a GPU.
+pub fn scene_bytes(grid: &VoxelGrid) -> u64 {
+    grid.bricks
+        .iter()
+        .filter(|b| b.lod_level == 0 && b.fill_state != FillState::Empty)
+        .map(|b| {
+            16 + if b.fill_state == FillState::Uniform {
+                0
+            } else {
+                u64::from(grid.brick_edge).pow(3)
+            }
+        })
+        .sum::<u64>()
+        + 1024
 }

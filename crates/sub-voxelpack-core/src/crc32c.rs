@@ -1,4 +1,4 @@
-//! Castagnoli CRC32C (`0x82F6_3B78` reflected polynomial) in pure `#![no_std]` safe Rust.
+//! Castagnoli CRC32C (`0x82F6_3B78` reflected polynomial) with optional hardware acceleration.
 
 const POLY: u32 = 0x82F6_3B78;
 
@@ -31,6 +31,10 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 
 /// Update an existing CRC32C checksum with `bytes`.
 pub fn crc32c_update(seed: u32, bytes: &[u8]) -> u32 {
+    crate::simd::crc(seed, bytes)
+}
+
+pub(crate) fn scalar(seed: u32, bytes: &[u8]) -> u32 {
     let mut crc = !seed;
     for &b in bytes {
         crc = TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);

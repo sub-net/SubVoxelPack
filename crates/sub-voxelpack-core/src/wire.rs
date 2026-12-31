@@ -101,62 +101,28 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
         }
     }
 
-    let mut dir_bytes = Vec::with_capacity(grid.bricks.len() * BRICK_ENTRY_SIZE);
-    for b in &grid.bricks {
-        if matches!(b.fill_state, FillState::Tree64 | FillState::SvdagRef)
-            && b.root_node_or_mat as usize >= grid.dag_nodes.len()
-        {
-            return Err(VoxelError::InvalidNodeRef);
-        }
-        let end = (b.attr_start as usize)
-            .checked_add(b.attr_len as usize)
-            .ok_or(VoxelError::InvalidAttrBounds)?;
-        if end > grid.attr_bytes.len() {
-            return Err(VoxelError::InvalidAttrBounds);
-        }
-        dir_bytes.extend_from_slice(&b.coord[0].to_le_bytes());
-        dir_bytes.extend_from_slice(&b.coord[1].to_le_bytes());
-        dir_bytes.extend_from_slice(&b.coord[2].to_le_bytes());
-        dir_bytes.push(b.fill_state as u8);
-        dir_bytes.push(b.lod_level);
-        push_u32(&mut dir_bytes, b.root_node_or_mat);
-        push_u32(&mut dir_bytes, b.attr_start);
-        push_u32(&mut dir_bytes, b.attr_len);
-    }
-
-    let mut pal_bytes = Vec::with_capacity(grid.palette.len() * PALETTE_ENTRY_SIZE);
-    for p in &grid.palette {
-        pal_bytes.extend_from_slice(&p.to_le_bytes());
-    }
-
-    let mut dag_bytes = Vec::with_capacity(grid.dag_nodes.len() * NODE12_SIZE);
-    for n in &grid.dag_nodes {
-        dag_bytes.extend_from_slice(&n.to_le_bytes());
-    }
-
-    let mut leaf_bytes = Vec::with_capacity(grid.leaf_occ.len() * 8);
-    for &w in &grid.leaf_occ {
-        leaf_bytes.extend_from_slice(&w.to_le_bytes());
-    }
-
-    let attr_raw_len = grid.attr_bytes.len() as u64;
-    let uncompressed_bytes = (dir_bytes.len() as u64)
-        .saturating_add(pal_bytes.len() as u64)
-        .saturating_add(dag_bytes.len() as u64)
-        .saturating_add(leaf_bytes.len() as u64)
-        .saturating_add(attr_raw_len);
-    if uncompressed_bytes + (grid.dag_nodes.len() * (size_of::<Node12>() - NODE12_SIZE)) as u64
-        > MAX_DECOMPRESSED_BYTES
-    {
-        return Err(VoxelError::LimitExceeded);
-    }
-
+    let lengths = [
+        grid.bricks.len() as u64 * BRICK_ENTRY_SIZE as u64,
+        grid.palette.len() as u64 * PALETTE_ENTRY_SIZE as u64,
+        grid.dag_nodes.len() as u64 * NODE12_SIZE as u64,
+        grid.leaf_occ.len() as u64 * 8,
+    ];
+    let fixed = lengths
+        .iter()
+        .try_fold(0u64, |sum, &n| sum.checked_add(n))
+        .ok_or(VoxelError::LimitExceeded)?;
+    let uncompressed_bytes = fixed
+        .checked_add(grid.attr_bytes.len() as u64)
+        .ok_or(VoxelError::LimitExceeded)?;
+    check_budget(uncompressed_bytes, grid.dag_nodes.len() as u32)?;
     let compressed = opts
         .compress_rans
         .then(|| encode_recoil_rans(&grid.attr_bytes, opts.split_interval))
         .filter(|data| {
-            grid.attr_bytes.len() <= crate::RATIO_FLOOR_BYTES
-                || grid.attr_bytes.len() <= data.len().saturating_mul(crate::MAX_EXPANSION_RATIO)
+            fixed + data.len() as u64 <= MAX_DECOMPRESSED_BYTES
+                && (grid.attr_bytes.len() <= crate::RATIO_FLOOR_BYTES
+                    || grid.attr_bytes.len()
+                        <= data.len().saturating_mul(crate::MAX_EXPANSION_RATIO))
         });
     let attr_encoded = compressed.as_deref().unwrap_or(&grid.attr_bytes);
     let mut flags = 0u8;
@@ -173,27 +139,8 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
         flags |= FLAG_HAS_PALETTE;
     }
 
-    let payload_len = (SECTION_TABLE_SIZE as u64)
-        + dir_bytes.len() as u64
-        + pal_bytes.len() as u64
-        + dag_bytes.len() as u64
-        + leaf_bytes.len() as u64
-        + attr_encoded.len() as u64;
-
-    let mut payload = Vec::with_capacity(payload_len as usize);
-    push_u64(&mut payload, dir_bytes.len() as u64);
-    push_u64(&mut payload, pal_bytes.len() as u64);
-    push_u64(&mut payload, dag_bytes.len() as u64);
-    push_u64(&mut payload, leaf_bytes.len() as u64);
-    push_u64(&mut payload, attr_encoded.len() as u64);
-    payload.extend_from_slice(&dir_bytes);
-    payload.extend_from_slice(&pal_bytes);
-    payload.extend_from_slice(&dag_bytes);
-    payload.extend_from_slice(&leaf_bytes);
-    payload.extend_from_slice(attr_encoded);
-
-    let payload_crc = crc32c(&payload);
-    let mut out = Vec::with_capacity(SVP1_HEADER_SIZE + payload.len());
+    let payload_len = SECTION_TABLE_SIZE as u64 + fixed + attr_encoded.len() as u64;
+    let mut out = reserve(SVP1_HEADER_SIZE + payload_len as usize)?;
     out.extend_from_slice(&SVP1_MAGIC);
     out.push(SVP1_VERSION);
     out.push(grid.brick_edge);
@@ -214,11 +161,47 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
     out.extend_from_slice(&grid.sdf_trunc_mm.to_le_bytes());
     push_u64(&mut out, uncompressed_bytes);
     push_u64(&mut out, payload_len);
-    push_u32(&mut out, payload_crc);
-    let hcrc = crc32c(&out[0..60]);
-    push_u32(&mut out, hcrc);
-    out.extend_from_slice(&payload);
+    out.resize(SVP1_HEADER_SIZE, 0);
+    for n in lengths {
+        push_u64(&mut out, n);
+    }
+    push_u64(&mut out, attr_encoded.len() as u64);
+    for b in &grid.bricks {
+        for c in b.coord {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.push(b.fill_state as u8);
+        out.push(b.lod_level);
+        push_u32(&mut out, b.root_node_or_mat);
+        push_u32(&mut out, b.attr_start);
+        push_u32(&mut out, b.attr_len);
+    }
+    for p in &grid.palette {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    for n in &grid.dag_nodes {
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+    for &w in &grid.leaf_occ {
+        push_u64(&mut out, w);
+    }
+    out.extend_from_slice(attr_encoded);
+    let payload_crc = crc32c(&out[SVP1_HEADER_SIZE..]);
+    out[56..60].copy_from_slice(&payload_crc.to_le_bytes());
+    let hcrc = crc32c(&out[..60]);
+    out[60..64].copy_from_slice(&hcrc.to_le_bytes());
     Ok(out)
+}
+
+fn check_budget(actual: u64, dag_node_count: u32) -> Result<(), VoxelError> {
+    let padding = u64::from(dag_node_count) * (size_of::<Node12>() - NODE12_SIZE) as u64;
+    if actual
+        .checked_add(padding)
+        .is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
+    {
+        return Err(VoxelError::LimitExceeded);
+    }
+    Ok(())
 }
 
 fn reserve<T>(n: usize) -> Result<Vec<T>, VoxelError> {
@@ -320,6 +303,9 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         return Err(VoxelError::LengthMismatch);
     }
 
+    if sum - SECTION_TABLE_SIZE as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err(VoxelError::LimitExceeded);
+    }
     let mut off = SECTION_TABLE_SIZE;
     let dir_slice = &payload[off..off + dir_len as usize];
     off += dir_len as usize;
@@ -343,26 +329,10 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         attr_len
     };
     let actual = fixed.checked_add(raw).ok_or(VoxelError::LimitExceeded)?;
-    let padding = u64::from(dag_node_count) * (size_of::<Node12>() - NODE12_SIZE) as u64;
-    if actual
-        .checked_add(padding)
-        .is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
-    {
-        return Err(VoxelError::LimitExceeded);
-    }
+    check_budget(actual, dag_node_count)?;
     if actual != uncompressed_bytes {
         return Err(VoxelError::LengthMismatch);
     }
-    let attr_bytes = if flags & FLAG_RECOIL_RANS != 0 {
-        decode_recoil_rans(attr_slice, raw as usize)?
-    } else {
-        {
-            let mut v = reserve(raw as usize)?;
-            v.extend_from_slice(attr_slice);
-            v
-        }
-    };
-
     let mut bricks = reserve(brick_count as usize)?;
     let mut prev_key: Option<(u64, u8)> = None;
     for i in 0..(brick_count as usize) {
@@ -398,7 +368,7 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         let end = (attr_start as usize)
             .checked_add(b_attr_len as usize)
             .ok_or(VoxelError::InvalidAttrBounds)?;
-        if end > attr_bytes.len() {
+        if end > raw as usize {
             return Err(VoxelError::InvalidAttrBounds);
         }
 
@@ -412,6 +382,13 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         });
     }
 
+    let attr_bytes = if flags & FLAG_RECOIL_RANS != 0 {
+        decode_recoil_rans(attr_slice, raw as usize)?
+    } else {
+        let mut v = reserve(raw as usize)?;
+        v.extend_from_slice(attr_slice);
+        v
+    };
     let mut palette = reserve(palette_count as usize)?;
     for i in 0..(palette_count as usize) {
         let po = i * PALETTE_ENTRY_SIZE;

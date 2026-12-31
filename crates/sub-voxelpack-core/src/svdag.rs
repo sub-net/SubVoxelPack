@@ -6,6 +6,7 @@
 //! `[first_child_or_leaf .. first_child_or_leaf + child_mask.count_ones()]`. Identical child
 //! runs (leaves, `16^3` subtrees, and full `64^3` bricks) share one pool slice.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -49,41 +50,96 @@ pub const fn cell4_bit(lx: usize, ly: usize, lz: usize) -> u32 {
 #[derive(Default)]
 struct DagPool {
     nodes: Vec<Node12>,
-    /// Sorted by `(hash, start, len)` for exact `#![no_std]` deduplication without HashMap.
-    runs: Vec<(u64, u32, u32)>,
+    // Collision chains keep equality exact without shifting a sorted vector.
+    runs: BTreeMap<(u64, usize), Vec<u32>>,
 }
 
 impl DagPool {
     fn intern_run(&mut self, slice: &[Node12], dedup: bool) -> u32 {
-        if slice.is_empty() {
-            return 0;
-        }
+        let start = self.nodes.len() as u32;
         if dedup {
-            let mut h = 0xcbf2_9ce4_8422_2325_u64;
-            h = hash_mix(h, slice.len() as u64);
-            for n in slice {
-                h = hash_mix(h, n.child_mask);
-                h = hash_mix(h, u64::from(n.first_child_or_leaf));
-            }
-            let pos = self.runs.partition_point(|&(rh, _, _)| rh < h);
-            let mut i = pos;
-            while i < self.runs.len() && self.runs[i].0 == h {
-                let (_, start, len) = self.runs[i];
-                if len as usize == slice.len()
-                    && &self.nodes[start as usize..start as usize + len as usize] == slice
-                {
-                    return start;
+            let hash = slice.iter().fold(0xcbf2_9ce4_8422_2325, |h, n| {
+                hash_mix(hash_mix(h, n.child_mask), u64::from(n.first_child_or_leaf))
+            });
+            let candidates = self.runs.entry((hash, slice.len())).or_default();
+            for &idx in candidates.iter() {
+                if &self.nodes[idx as usize..idx as usize + slice.len()] == slice {
+                    return idx;
                 }
-                i += 1;
             }
-            let start = self.nodes.len() as u32;
-            self.nodes.extend_from_slice(slice);
-            self.runs.insert(i, (h, start, slice.len() as u32));
-            start
-        } else {
-            let start = self.nodes.len() as u32;
-            self.nodes.extend_from_slice(slice);
-            start
+            candidates.push(start);
+        }
+        self.nodes.extend_from_slice(slice);
+        start
+    }
+
+    // Only commit a batch after the representation decision. Dense bricks
+    // leave no unreachable runs in the global pool.
+    fn intern_batch(&mut self, batch: &mut Batch, dedup: bool) -> u32 {
+        for mid in &mut batch.mids {
+            let start = mid.first_child_or_leaf as usize;
+            let end = start + mid.child_mask.count_ones() as usize;
+            mid.first_child_or_leaf = self.intern_run(&batch.leaves[start..end], dedup);
+        }
+        let start = self.intern_run(&batch.mids, dedup);
+        self.intern_run(
+            &[Node12 {
+                child_mask: batch.root,
+                first_child_or_leaf: start,
+            }],
+            dedup,
+        )
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    root: u64,
+    mids: Vec<Node12>,
+    leaves: Vec<Node12>,
+    values: Vec<u8>,
+}
+
+impl Batch {
+    fn gather(
+        &mut self,
+        dense: &[u8],
+        edge: usize,
+        compact: impl Fn(&[u8; 64], &mut Vec<u8>) -> u64,
+    ) {
+        self.root = 0;
+        self.mids.clear();
+        self.leaves.clear();
+        self.values.clear();
+        for i in 0..64 {
+            let base = offset([0; 3], i, 16);
+            if base.iter().any(|&v| v >= edge) {
+                continue;
+            }
+            let mut mid = Node12 {
+                first_child_or_leaf: self.leaves.len() as u32,
+                ..Default::default()
+            };
+            for j in 0..64 {
+                let [x, y, z] = offset(base, j, 4);
+                let mut block = [0; 64];
+                for (line, dst) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let src = ((z + line / 4) * edge + y + line % 4) * edge + x;
+                    dst.copy_from_slice(&dense[src..src + 4]);
+                }
+                let mask = compact(&block, &mut self.values);
+                if mask != 0 {
+                    mid.child_mask |= 1 << j;
+                    self.leaves.push(Node12 {
+                        child_mask: mask,
+                        first_child_or_leaf: self.leaves.len() as u32,
+                    });
+                }
+            }
+            if mid.child_mask != 0 {
+                self.root |= 1 << i;
+                self.mids.push(mid);
+            }
         }
     }
 }
@@ -128,29 +184,17 @@ pub fn build_grid_from_dense_bricks(
     let mut attr_bytes = Vec::new();
     let mut leaf_occ = Vec::new();
     let mut max_mat = 1u8;
+    let mut batch = Batch::default();
 
     for &idx in &sorted_idx {
         let (coord, ref dense) = bricks_in[idx];
         if dense.len() != vol {
             return Err(VoxelError::LengthMismatch);
         }
-        let mut occupied = 0usize;
-        let mut first_mat = 0u8;
-        let mut uniform = true;
-        for &v in dense {
-            if v != 0 {
-                if occupied == 0 {
-                    first_mat = v;
-                } else if v != first_mat {
-                    uniform = false;
-                }
-                occupied += 1;
-                max_mat = max_mat.max(v);
-            } else {
-                uniform = false;
-            }
-        }
-        if occupied == 0 {
+        let first_mat = dense[0];
+        let uniform = dense.iter().all(|&v| v == first_mat);
+        max_mat = max_mat.max(dense.iter().copied().max().unwrap_or(0));
+        if uniform && first_mat == 0 {
             bricks.push(BrickEntry {
                 coord,
                 fill_state: FillState::Empty,
@@ -161,7 +205,7 @@ pub fn build_grid_from_dense_bricks(
             });
             continue;
         }
-        if uniform && occupied == vol {
+        if uniform {
             bricks.push(BrickEntry {
                 coord,
                 fill_state: FillState::Uniform,
@@ -173,23 +217,13 @@ pub fn build_grid_from_dense_bricks(
             continue;
         }
 
-        // Choose between sparse 64-tree/SVDAG and dense brick by exact byte cost (`arxiv:2410.14128`).
-        let mut leaf_masks: Vec<u64> = Vec::new();
-        let mut active_vals: Vec<u8> = Vec::with_capacity(occupied);
-        let root_node = encode_brick_tree64(
-            dense,
-            edge,
-            &mut dag,
-            dedup_svdag,
-            &mut leaf_masks,
-            &mut active_vals,
-        );
-        let tree_est_bytes = active_vals.len() + leaf_masks.len() * 12 + 12;
-
+        batch.gather(dense, edge, crate::simd::compact);
+        let tree_est_bytes = batch.values.len() + batch.leaves.len() * 12 + 12;
         if tree_est_bytes < vol {
+            let root_node = dag.intern_batch(&mut batch, dedup_svdag);
             let attr_start = attr_bytes.len() as u32;
-            attr_bytes.extend_from_slice(&active_vals);
-            leaf_occ.extend_from_slice(&leaf_masks);
+            attr_bytes.extend_from_slice(&batch.values);
+            leaf_occ.extend(batch.leaves.iter().map(|n| n.child_mask));
             bricks.push(BrickEntry {
                 coord,
                 fill_state: if dedup_svdag {
@@ -200,7 +234,7 @@ pub fn build_grid_from_dense_bricks(
                 lod_level: 0,
                 root_node_or_mat: root_node,
                 attr_start,
-                attr_len: active_vals.len() as u32,
+                attr_len: batch.values.len() as u32,
             });
         } else {
             let attr_start = attr_bytes.len() as u32;
@@ -234,11 +268,11 @@ pub fn build_grid_from_dense_bricks(
                 let mut down = vec![0u8; out_edge * out_edge * out_edge];
                 let mut first = 0u8;
                 let mut occ = 0usize;
+                let mut counts = [0u16; 256];
+                let mut vals = [0u8; 256];
                 for z in 0..out_edge {
                     for y in 0..out_edge {
                         for x in 0..out_edge {
-                            let mut counts = [0u16; 256];
-                            let mut vals = [0u8; 256];
                             let mut distinct = 0;
                             let mut best = 0u8;
                             for dz in 0..step {
@@ -260,8 +294,11 @@ pub fn build_grid_from_dense_bricks(
                                 }
                             }
                             // Preserve first-seen tie breaking across all nonzero labels.
+                            let mut best_count = 0;
                             for &v in &vals[..distinct] {
-                                if counts[v as usize] > counts[best as usize] {
+                                let count = core::mem::take(&mut counts[v as usize]);
+                                if count > best_count {
+                                    best_count = count;
                                     best = v;
                                 }
                             }
@@ -328,93 +365,6 @@ pub fn build_grid_from_dense_bricks(
     })
 }
 
-fn encode_brick_tree64(
-    dense: &[u8],
-    edge: usize,
-    dag: &mut DagPool,
-    dedup: bool,
-    leaf_masks: &mut Vec<u64>,
-    active_vals: &mut Vec<u8>,
-) -> u32 {
-    let mut root_mask = 0u64;
-    let mut l1_children: Vec<Node12> = Vec::new();
-
-    for r1z in 0..4usize {
-        for r1y in 0..4usize {
-            for r1x in 0..4usize {
-                let bx0 = r1x * 16;
-                let by0 = r1y * 16;
-                let bz0 = r1z * 16;
-                if bx0 >= edge || by0 >= edge || bz0 >= edge {
-                    continue;
-                }
-                let mut mid_mask = 0u64;
-                let mut l2_children: Vec<Node12> = Vec::new();
-                for r2z in 0..4usize {
-                    for r2y in 0..4usize {
-                        for r2x in 0..4usize {
-                            let mx0 = bx0 + r2x * 4;
-                            let my0 = by0 + r2y * 4;
-                            let mz0 = bz0 + r2z * 4;
-                            if mx0 >= edge || my0 >= edge || mz0 >= edge {
-                                continue;
-                            }
-                            let mut leaf_mask = 0u64;
-                            for lz in 0..4usize {
-                                let vz = mz0 + lz;
-                                if vz >= edge {
-                                    break;
-                                }
-                                for ly in 0..4usize {
-                                    let vy = my0 + ly;
-                                    if vy >= edge {
-                                        break;
-                                    }
-                                    for lx in 0..4usize {
-                                        let vx = mx0 + lx;
-                                        if vx >= edge {
-                                            break;
-                                        }
-                                        let v = dense[(vz * edge + vy) * edge + vx];
-                                        if v != 0 {
-                                            leaf_mask |= 1u64 << cell4_bit(lx, ly, lz);
-                                            active_vals.push(v);
-                                        }
-                                    }
-                                }
-                            }
-                            if leaf_mask != 0 {
-                                mid_mask |= 1u64 << cell4_bit(r2x, r2y, r2z);
-                                let leaf_idx = leaf_masks.len() as u32;
-                                leaf_masks.push(leaf_mask);
-                                l2_children.push(Node12 {
-                                    child_mask: leaf_mask,
-                                    first_child_or_leaf: leaf_idx,
-                                });
-                            }
-                        }
-                    }
-                }
-                if mid_mask != 0 {
-                    root_mask |= 1u64 << cell4_bit(r1x, r1y, r1z);
-                    let l2_start = dag.intern_run(&l2_children, dedup);
-                    l1_children.push(Node12 {
-                        child_mask: mid_mask,
-                        first_child_or_leaf: l2_start,
-                    });
-                }
-            }
-        }
-    }
-
-    let l1_start = dag.intern_run(&l1_children, dedup);
-    let root = [Node12 {
-        child_mask: root_mask,
-        first_child_or_leaf: l1_start,
-    }];
-    dag.intern_run(&root, dedup)
-}
-
 /// Reconstruct dense `edge^3` byte slice for one brick entry.
 pub fn decode_brick_dense_u8(grid: &VoxelGrid, brick_idx: usize) -> Result<Vec<u8>, VoxelError> {
     decode_brick_exact(grid, brick_idx)
@@ -460,7 +410,7 @@ pub fn decode_brick_exact(grid: &VoxelGrid, brick_idx: usize) -> Result<Vec<u8>,
         .ok_or(VoxelError::InvalidAttrBounds)?;
     let edge = brick_resolution(grid, b)?;
     let mut out = vec![0; edge.pow(3)];
-    visit_brick(grid, b, edge, Some(&mut out))?;
+    visit_brick(grid, b, edge, Some(&mut out), None)?;
     Ok(out)
 }
 
@@ -478,8 +428,12 @@ pub(crate) fn brick_resolution(grid: &VoxelGrid, b: &BrickEntry) -> Result<usize
 }
 
 pub(crate) fn validate_bricks(grid: &VoxelGrid) -> Result<(), VoxelError> {
+    let mut leaves = grid.leaf_occ.iter();
     for b in &grid.bricks {
-        visit_brick(grid, b, brick_resolution(grid, b)?, None)?;
+        visit_brick(grid, b, brick_resolution(grid, b)?, None, Some(&mut leaves))?;
+    }
+    if leaves.len() != 0 {
+        return Err(VoxelError::InvalidNodeRef);
     }
     Ok(())
 }
@@ -518,6 +472,7 @@ fn visit_brick(
     b: &BrickEntry,
     edge: usize,
     mut out: Option<&mut [u8]>,
+    mut leaves: Option<&mut core::slice::Iter<'_, u64>>,
 ) -> Result<(), VoxelError> {
     use VoxelError::{InvalidAttrBounds, InvalidNodeRef};
     let start = b.attr_start as usize;
@@ -572,6 +527,11 @@ fn visit_brick(
                     {
                         return Err(InvalidNodeRef);
                     }
+                    if let Some(ref mut stream) = leaves {
+                        if stream.next() != Some(&leaf.child_mask) {
+                            return Err(InvalidNodeRef);
+                        }
+                    }
                     leaf_index += 1;
                     let next = cursor + leaf.child_mask.count_ones() as usize;
                     let vals = attrs.get(cursor..next).ok_or(InvalidAttrBounds)?;
@@ -595,4 +555,56 @@ fn visit_brick(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod simd_parity {
+    use super::*;
+    #[test]
+    fn exact_runs_and_attribute_order() {
+        for edge in [32usize, 64] {
+            let d: Vec<u8> = (0..edge.pow(3))
+                .map(|i| {
+                    if (i * 37 + i / 131) % 11 < 4 {
+                        (i % 255 + 1) as u8
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let mut reference = Batch::default();
+            reference.gather(&d, edge, |block, values| {
+                let mut mask = 0;
+                for (i, &v) in block.iter().enumerate() {
+                    if v != 0 {
+                        mask |= 1 << i;
+                        values.push(v);
+                    }
+                }
+                mask
+            });
+            let mut actual = Batch::default();
+            actual.gather(&d, edge, crate::simd::compact);
+            assert_eq!(actual.values, reference.values);
+            let mut a = DagPool::default();
+            let mut b = DagPool::default();
+            assert_eq!(
+                a.intern_batch(&mut actual, true),
+                b.intern_batch(&mut reference, true)
+            );
+            assert_eq!(a.nodes, b.nodes);
+            let grid = build_grid_from_dense_bricks(
+                edge as u8,
+                CoordFrame::YUpRh,
+                1.,
+                [0.; 3],
+                true,
+                1,
+                &[([0; 3], d.clone()), ([1; 3], d.clone())],
+            )
+            .unwrap();
+            assert_eq!(grid.dag_nodes, a.nodes);
+            assert_eq!(decode_brick_exact(&grid, 1).unwrap(), d);
+        }
+    }
 }

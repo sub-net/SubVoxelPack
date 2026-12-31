@@ -36,7 +36,7 @@ fn synthetic_scene(edge: u8) -> Result<sub_voxelpack_core::VoxelGrid, String> {
     .map_err(|err| err.to_string())
 }
 
-fn synthetic_cube_gwn() -> AntipodalGwnMesh {
+fn synthetic_cube_gwn(open: bool) -> AntipodalGwnMesh {
     let p = [
         [-0.5, -0.5, -0.5],
         [0.5, -0.5, -0.5],
@@ -61,7 +61,7 @@ fn synthetic_cube_gwn() -> AntipodalGwnMesh {
         [1, 2, 6],
         [1, 6, 5],
     ];
-    AntipodalGwnMesh::from_indexed(&p, &idx, 1e-4)
+    AntipodalGwnMesh::from_indexed(&p, if open { &idx[..10] } else { &idx }, 1e-4)
 }
 
 fn arg_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
@@ -131,7 +131,7 @@ fn cmd_voxelize(args: &[String]) -> Result<(), String> {
         .unwrap_or("0.1")
         .parse()
         .map_err(|_| "bad --voxel-size")?;
-    let mesh = synthetic_cube_gwn();
+    let mesh = synthetic_cube_gwn(false);
     let grid = mesh
         .voxelize_solid(vs, 0.5, &VoxelizeOptions::default())
         .map_err(|e| e.to_string())?;
@@ -188,6 +188,8 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         grid.dag_nodes.len(),
         grid.lod_levels
     );
+    #[cfg(feature = "gpu")]
+    println!("gpu_scene_bytes={}", sub_voxelpack_wgpu::scene_bytes(&grid));
     Ok(())
 }
 
@@ -208,7 +210,19 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_bench() -> Result<(), String> {
+fn measured<T>(mut f: impl FnMut() -> T) -> f64 {
+    const ROUNDS: u32 = 5;
+    let start = Instant::now();
+    for _ in 0..ROUNDS {
+        std::hint::black_box(f());
+    }
+    start.elapsed().as_secs_f64() * 1000. / f64::from(ROUNDS)
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    use sub_voxelpack_core::{crc32c, decode_recoil_rans, encode_recoil_rans};
+    let json = args.iter().any(|a| a == "--json");
+    let extended = json || args.iter().any(|a| a == "--extended");
     let grid = synthetic_scene(32)?;
     let t0 = Instant::now();
     let wire = encode_svp1(&grid, &EncodeOptions::default()).map_err(|e| e.to_string())?;
@@ -221,20 +235,106 @@ fn cmd_bench() -> Result<(), String> {
         let _ = decode_brick_exact(&dec, 0).map_err(|e| e.to_string())?;
     }
     let dec_ms = t1.elapsed().as_secs_f64() * 1e3 / f64::from(rounds);
-    println!(
-        "bench svp1 encode={enc_ms:.2} ms ({} B) decode={dec_ms:.2} ms",
-        wire.len()
-    );
-
-    let mesh = synthetic_cube_gwn();
+    let mesh = synthetic_cube_gwn(false);
     let t2 = Instant::now();
     let _ = mesh
         .voxelize_solid(0.1, 0.5, &VoxelizeOptions::default())
         .map_err(|e| e.to_string())?;
-    println!(
-        "bench gwn voxelize={:.2} ms",
-        t2.elapsed().as_secs_f64() * 1e3
-    );
+    let gwn_ms = t2.elapsed().as_secs_f64() * 1e3;
+    if !json {
+        println!(
+            "bench svp1 encode={enc_ms:.2} ms ({} B) decode={dec_ms:.2} ms",
+            wire.len()
+        );
+        println!("bench gwn voxelize={gwn_ms:.2} ms");
+    }
+    if !extended {
+        return Ok(());
+    }
+    let large = synthetic_scene(64)?;
+    let open = synthetic_cube_gwn(true);
+    let data: Vec<_> = (0..262144)
+        .map(|i| ((i * 37 + i / 17) % 29) as u8)
+        .collect();
+    let coded = encode_recoil_rans(&data, 4096);
+    let bricks: Vec<_> = (0..8)
+        .map(|i| {
+            let mut d = vec![0; 64 * 64 * 64];
+            for (j, m) in d.iter_mut().enumerate() {
+                if (j * 19 + j / 31 + i) % 11 < 3 {
+                    *m = 1 + (j % 17) as u8;
+                }
+            }
+            ([i as i16, 0, 0], d)
+        })
+        .collect();
+    let build =
+        || build_grid_from_dense_bricks(64, CoordFrame::YUpRh, 0.05, [0.; 3], true, 1, &bricks);
+    let multi = build().map_err(|e| e.to_string())?;
+    let encoded = encode_svp1(&large, &Default::default()).map_err(|e| e.to_string())?;
+    let metrics = [
+        ("encode_ms", enc_ms),
+        ("decode_ms", dec_ms),
+        ("gwn_ms", gwn_ms),
+        (
+            "encode64_ms",
+            measured(|| encode_svp1(&large, &Default::default()).unwrap()),
+        ),
+        ("decode64_ms", measured(|| decode_svp1(&encoded).unwrap())),
+        (
+            "multibrick_ms",
+            measured(|| encode_svp1(&multi, &Default::default()).unwrap()),
+        ),
+        ("dag_build_ms", measured(|| build().unwrap())),
+        (
+            "dag_decode_ms",
+            measured(|| decode_brick_exact(&multi, 0).unwrap()),
+        ),
+        (
+            "open_gwn_ms",
+            measured(|| open.voxelize_solid(0.1, 0.5, &Default::default()).unwrap()),
+        ),
+        (
+            "greedy_ms",
+            measured(|| extract_greedy_mesh(&large, &Default::default()).unwrap()),
+        ),
+        (
+            "surface_nets_ms",
+            measured(|| {
+                extract_surface_nets(
+                    &large,
+                    &SurfaceNetsOptions {
+                        smooth_iterations: 0,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            }),
+        ),
+        (
+            "rans_encode_ms",
+            measured(|| encode_recoil_rans(&data, 4096)),
+        ),
+        (
+            "rans_decode_ms",
+            measured(|| decode_recoil_rans(&coded, data.len()).unwrap()),
+        ),
+        (
+            "crc32c_ms",
+            measured(|| crc32c(std::hint::black_box(&data))),
+        ),
+    ];
+    if json {
+        print!("{{\"bytes\":{}", wire.len());
+        for (key, value) in metrics {
+            print!(",\"{key}\":{value:.6}");
+        }
+        println!("}}");
+    } else {
+        for (key, value) in &metrics[3..] {
+            println!("bench {key}={value:.6}");
+        }
+    }
     Ok(())
 }
 
@@ -247,7 +347,7 @@ fn main() -> ExitCode {
         Some("mesh") => cmd_mesh(&args[1..]),
         Some("info") => cmd_info(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
-        Some("bench") => cmd_bench(),
+        Some("bench") => cmd_bench(&args[1..]),
         _ => {
             eprintln!(
                 "usage: sub-voxelpack <pack|unpack|voxelize|mesh|info|verify|bench> [options]"

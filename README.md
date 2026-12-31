@@ -14,6 +14,16 @@ The reader checks CRCs, section totals, the 512 MiB decoded data budget (includi
 - `crates/sub-voxelpack-ffi`: panic-safe C99 FFI (`libsub_voxelpack.so.0`, `include/sub_voxelpack.h`, `sub-voxelpack.pc`).
 - `crates/sub-voxelpack-wasm`: WebAssembly (`wasm-bindgen`) bindings for `wasm32-unknown-unknown`.
 
+## Acceleration and benchmarks
+
+Rust 1.89 or newer is required for the stable AVX-512 intrinsics. The CLI enables `std` and `simd` by default. On x86-64, runtime dispatch selects SSE2, SSE4.1, SSE4.2/PCLMULQDQ, AVX2 or AVX-512 kernels with BW, VL, VBMI, VBMI2 and GFNI where available. Bare-metal builds use compile-time features. AArch64 NEON and wasm32 SIMD128 accelerate occupancy packing. The default core build remains scalar and forbids unsafe code.
+
+Closed meshes use a YZ bounding volume hierarchy and reuse signed crossings per X scanline. Open meshes integrate triangle solid angles in input order with f64 packets. The SIMD parity test allows 2 × 10⁻¹⁴ radians per triangle. Integer kernels must match exactly.
+
+Run `sub-voxelpack bench` for the two original timings. Use `bench --extended` for larger cases or `bench --json` for one JSON object with all measurements. Extended timings average five runs and include two 64³ bricks, eight-brick DAG construction, open-shell voxelization, both meshers (Surface Nets without smoothing), and 262144-byte rANS and CRC32C inputs.
+
+`BrickRaymarcher::upload(device, queue, grid)` returns a result and uploads the complete LOD0 scene. Each nonuniform brick uses one byte per cell on the GPU. Use `scene_bytes` to check the required storage size.
+
 ## License
 
 Source-available under `MITNC-1.1` (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). See `LICENSE`.

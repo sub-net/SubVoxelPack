@@ -2,6 +2,10 @@
 
 #![no_std]
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
+#[cfg(feature = "std")]
+extern crate std;
+mod simd;
 extern crate alloc;
 
 pub mod crc32c;

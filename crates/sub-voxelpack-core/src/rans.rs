@@ -77,20 +77,17 @@ fn build_frequencies(data: &[u8]) -> [u16; 256] {
     freqs
 }
 
-fn build_cum_and_lut(freqs: &[u16; 256]) -> ([u16; 257], [u8; 4096]) {
-    let mut cum = [0u16; 257];
-    let mut lut = [0u8; 4096];
-    let mut acc = 0usize;
-    for s in 0..256 {
-        cum[s] = acc as u16;
-        let f = usize::from(freqs[s]);
-        for slot in &mut lut[acc..acc + f] {
-            *slot = s as u8;
+// Packed decode slot: symbol (8), offset within symbol (12), frequency minus one (12).
+pub(crate) fn build_lut(freqs: &[u16; 256]) -> [u32; 4096] {
+    let mut lut = [0; 4096];
+    let mut at = 0;
+    for (symbol, &freq) in freqs.iter().enumerate() {
+        for offset in 0..u32::from(freq) {
+            lut[at] = symbol as u32 | (offset << 8) | ((u32::from(freq) - 1) << 20);
+            at += 1;
         }
-        acc += f;
     }
-    cum[256] = acc as u16;
-    (cum, lut)
+    lut
 }
 
 /// Encode `data` with 4-way interleaved Recoil rANS and adaptive split metadata.
@@ -108,7 +105,10 @@ pub fn encode_recoil_rans(data: &[u8], split_interval: usize) -> Vec<u8> {
     }
 
     let freqs = build_frequencies(data);
-    let (cum, _) = build_cum_and_lut(&freqs);
+    let mut cum = [0u16; 256];
+    for i in 1..256 {
+        cum[i] = cum[i - 1] + freqs[i - 1];
+    }
     let active: Vec<(u8, u16)> = (0..256)
         .filter_map(|s| {
             let f = freqs[s];
@@ -123,6 +123,7 @@ pub fn encode_recoil_rans(data: &[u8], split_interval: usize) -> Vec<u8> {
     // Record checkpoints in reverse; converted to forward word offsets after encoding.
     let mut rev_splits: Vec<(u32, usize, [u32; LANES])> = Vec::new();
 
+    let mut checkpoint = (data.len() - 1) / interval * interval;
     for i in (0..data.len()).rev() {
         let lane = i % LANES;
         let sym = usize::from(data[i]);
@@ -130,12 +131,13 @@ pub fn encode_recoil_rans(data: &[u8], split_interval: usize) -> Vec<u8> {
         let start = u32::from(cum[sym]);
         let x_max = u64::from((RANS_L >> PROB_BITS) << 16) * u64::from(freq);
         let mut x = states[lane];
-        while u64::from(x) >= x_max {
+        if u64::from(x) >= x_max {
             rev_words.push((x & 0xFFFF) as u16);
             x >>= 16;
         }
         states[lane] = ((x / freq) << PROB_BITS) + (x % freq) + start;
-        if i > 0 && i % interval == 0 {
+        if i > 0 && i == checkpoint {
+            checkpoint -= interval;
             rev_splits.push((i as u32, rev_words.len(), states));
         }
     }
@@ -207,8 +209,10 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
             && split_count == 0
             && bytes.len() == 28
             && bytes[8..24]
-                .chunks_exact(4)
-                .all(|s| s == RANS_L.to_le_bytes())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|s| *s == RANS_L.to_le_bytes())
             && bytes[24..] == [0; 4]
         {
             Ok(Vec::new())
@@ -220,7 +224,6 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
         return Err(VoxelError::MalformedRans);
     }
 
-    let (cum, lut) = build_cum_and_lut(&freqs);
     let mut states = [0u32; LANES];
     for st in &mut states {
         *st = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
@@ -237,12 +240,24 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
     }
     // Validate split entries stay inside bounds even during sequential decode.
     let mut prev_sym = 0u32;
+    let mut prev_word = 0u32;
     for _ in 0..split_count {
         let sym_idx =
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         if sym_idx == 0 || sym_idx as usize >= out_len || sym_idx <= prev_sym {
             return Err(VoxelError::MalformedRans);
         }
+        let word = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        if word < prev_word
+            || bytes[off + 8..off + 24]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|&v| u32::from_le_bytes(v) < RANS_L)
+        {
+            return Err(VoxelError::MalformedRans);
+        }
+        prev_word = word;
         prev_sym = sym_idx;
         off += 8 + LANES * 4;
     }
@@ -250,38 +265,82 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
         u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
     off += 4;
     let stream_bytes = word_count.checked_mul(2).ok_or(VoxelError::MalformedRans)?;
-    if off.checked_add(stream_bytes) != Some(bytes.len()) {
+    if prev_word as usize > word_count || off.checked_add(stream_bytes) != Some(bytes.len()) {
         return Err(VoxelError::MalformedRans);
     }
     let stream = &bytes[off..];
-    let mut wpos = 0usize;
+
     let mut out = Vec::new();
     out.try_reserve_exact(out_len)
         .map_err(|_| VoxelError::LimitExceeded)?;
     out.resize(out_len, 0u8);
-    let mask = PROB_SUM - 1;
-    for (i, dst) in out.iter_mut().enumerate() {
-        let lane = i % LANES;
-        let x = states[lane];
-        let slot = (x & mask) as usize;
-        let sym = lut[slot];
-        *dst = sym;
-        let si = usize::from(sym);
-        let freq = u32::from(freqs[si]);
-        let start = u32::from(cum[si]);
-        let mut nx = freq * (x >> PROB_BITS) + (x & mask) - start;
-        while nx < RANS_L {
-            if wpos >= word_count {
-                return Err(VoxelError::MalformedRans);
-            }
-            let w = u32::from(u16::from_le_bytes([stream[wpos * 2], stream[wpos * 2 + 1]]));
-            wpos += 1;
-            nx = (nx << 16) | w;
+    crate::simd::decode_lanes(states, &freqs, stream, &mut out)?;
+    Ok(out)
+}
+
+fn advance(x: [u32; 4], slots: [u32; 4]) -> [u32; 4] {
+    core::array::from_fn(|i| {
+        ((slots[i] >> 20) + 1) * (x[i] >> PROB_BITS) + ((slots[i] >> 8) & 4095)
+    })
+}
+
+// Dispatch once per stream, preserving word order even when several lanes renormalize.
+#[inline(always)]
+pub(crate) fn decode_groups(
+    mut states: [u32; 4],
+    lut: &[u32; 4096],
+    stream: &[u8],
+    out: &mut [u8],
+) -> Result<(), VoxelError> {
+    let mut words = stream.as_chunks::<2>().0.iter();
+    for group in out.chunks_mut(4) {
+        let slots = states.map(|x| lut[(x & 4095) as usize]);
+        let next = advance(states, slots);
+        for (i, dst) in group.iter_mut().enumerate() {
+            *dst = slots[i] as u8;
+            let x = next[i];
+            states[i] = if x < RANS_L {
+                let word = words.next().ok_or(VoxelError::MalformedRans)?;
+                (x << 16) | u32::from(u16::from_le_bytes([word[0], word[1]]))
+            } else {
+                x
+            };
         }
-        states[lane] = nx;
     }
-    if wpos != word_count || states != [RANS_L; LANES] {
+    if words.len() != 0 || states != [RANS_L; 4] {
         return Err(VoxelError::MalformedRans);
     }
-    Ok(out)
+    Ok(())
+}
+
+#[cfg(test)]
+mod simd_parity {
+    use super::*;
+    #[test]
+    fn uniform_lanes() {
+        for n in [256, 512, 1024, 32768] {
+            let data: Vec<_> = (0..n).map(|i| (i * 173) as u8).collect();
+            let wire = encode_recoil_rans(&data, 4096);
+            assert_eq!(decode_recoil_rans(&wire, n).unwrap(), data);
+            assert!(decode_recoil_rans(&wire[..wire.len() - 2], n).is_err());
+        }
+    }
+
+    #[test]
+    fn four_lanes_with_tails_and_renormalization() {
+        for n in [1, 2, 3, 4, 5, 7, 256, 1025, 4099, 65000] {
+            let data: Vec<_> = (0..n).map(|i| ((i * 71 + i / 7) % 251) as u8).collect();
+            let stream = encode_recoil_rans(&data, 257);
+            let lut = build_lut(&build_frequencies(&data));
+            let at = 8 + 3 * usize::from(u16::from_le_bytes([stream[4], stream[5]]));
+            let states = core::array::from_fn(|i| {
+                u32::from_le_bytes(stream[at + 4 * i..at + 4 * i + 4].try_into().unwrap())
+            });
+            let splits = usize::from(u16::from_le_bytes([stream[6], stream[7]]));
+            let mut scalar = alloc::vec![0;n];
+            decode_groups(states, &lut, &stream[at + 20 + splits * 24..], &mut scalar).unwrap();
+            assert_eq!(scalar, data);
+            assert_eq!(decode_recoil_rans(&stream, n).unwrap(), scalar);
+        }
+    }
 }
