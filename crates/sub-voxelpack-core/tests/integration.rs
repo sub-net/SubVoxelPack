@@ -188,3 +188,36 @@ fn surface_nets_greedy_mesh_and_vox_import() {
     let vdense = decode_brick_exact(&vg, 0).unwrap();
     assert_eq!(vdense[(4 * 32 + 3) * 32 + 2], 7);
 }
+
+#[test]
+fn gwn_preserves_sub_ulp_samples_and_rejects_bad_limits() {
+    let (mut p, t) = unit_cube_mesh();
+    for v in &mut p {
+        v[0] += 4194304.;
+    }
+    let mesh = AntipodalGwnMesh::from_indexed(&p, &t, 1e-4);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            mesh.voxelize_solid(0.125, bad, &Default::default()),
+            Err(VoxelError::InvalidGeometry)
+        );
+    }
+    assert_eq!(
+        mesh.voxelize_solid(
+            1e-12,
+            0.5,
+            &VoxelizeOptions {
+                max_dim_voxels: u32::MAX,
+                ..Default::default()
+            }
+        ),
+        Err(VoxelError::LimitExceeded)
+    );
+    let g = mesh
+        .voxelize_solid(0.125, 0.5, &Default::default())
+        .unwrap();
+    let d = decode_brick_exact(&g, 0).unwrap();
+    for x in 0..10 {
+        assert_eq!(d[2 * 1024 + 4 * 32 + x], u8::from((1..9).contains(&x)));
+    }
+}

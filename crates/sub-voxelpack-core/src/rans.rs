@@ -3,7 +3,6 @@
 //! Stores a compact frequency table, bounded post-renormalization split checkpoints for
 //! decoder-adaptive parallel decoding, and an interleaved 16-bit-word rANS bitstream.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::VoxelError;
@@ -117,7 +116,8 @@ pub fn encode_recoil_rans(data: &[u8], split_interval: usize) -> Vec<u8> {
         })
         .collect();
 
-    let interval = split_interval.max(256);
+    // The wire count is u16. Widen checkpoint spacing instead of truncating it.
+    let interval = split_interval.max(256).max(data.len().div_ceil(1 << 16));
     let mut states = [RANS_L; LANES];
     let mut rev_words: Vec<u16> = Vec::with_capacity(data.len() / 2 + 16);
     // Record checkpoints in reverse; converted to forward word offsets after encoding.
@@ -203,7 +203,14 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
         off += 3;
     }
     if out_len == 0 {
-        return if active_count == 0 {
+        return if active_count == 0
+            && split_count == 0
+            && bytes.len() == 28
+            && bytes[8..24]
+                .chunks_exact(4)
+                .all(|s| s == RANS_L.to_le_bytes())
+            && bytes[24..] == [0; 4]
+        {
             Ok(Vec::new())
         } else {
             Err(VoxelError::MalformedRans)
@@ -233,7 +240,7 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
     for _ in 0..split_count {
         let sym_idx =
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        if sym_idx == 0 || sym_idx as usize >= out_len || sym_idx < prev_sym {
+        if sym_idx == 0 || sym_idx as usize >= out_len || sym_idx <= prev_sym {
             return Err(VoxelError::MalformedRans);
         }
         prev_sym = sym_idx;
@@ -243,12 +250,15 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
         u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
     off += 4;
     let stream_bytes = word_count.checked_mul(2).ok_or(VoxelError::MalformedRans)?;
-    if off + stream_bytes != bytes.len() {
+    if off.checked_add(stream_bytes) != Some(bytes.len()) {
         return Err(VoxelError::MalformedRans);
     }
     let stream = &bytes[off..];
     let mut wpos = 0usize;
-    let mut out = vec![0u8; out_len];
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|_| VoxelError::LimitExceeded)?;
+    out.resize(out_len, 0u8);
     let mask = PROB_SUM - 1;
     for (i, dst) in out.iter_mut().enumerate() {
         let lane = i % LANES;
@@ -270,7 +280,7 @@ pub fn decode_recoil_rans(bytes: &[u8], max_out_bytes: usize) -> Result<Vec<u8>,
         }
         states[lane] = nx;
     }
-    if wpos != word_count {
+    if wpos != word_count || states != [RANS_L; LANES] {
         return Err(VoxelError::MalformedRans);
     }
     Ok(out)

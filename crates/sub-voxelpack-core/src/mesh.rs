@@ -1,6 +1,7 @@
 //! Parallel Discrete Surface Nets (`arxiv:2401.14906`) and 2D greedy voxel meshing with
 //! exact 4-corner ambient occlusion.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use libm::sqrt;
@@ -9,181 +10,179 @@ use crate::error::VoxelError;
 use crate::svdag::decode_brick_exact;
 use crate::types::{GreedyMeshOptions, IndexedMesh, SurfaceNetsOptions, VoxelGrid};
 
-/// Extract a multi-material shared surface mesh via two-phase Discrete Surface Nets with
-/// deterministic double-buffered constrained Laplacian smoothing (`arxiv:2401.14906`).
+// A one-cell halo covers face neighbours and diagonal AO / dual cell samples.
+// Coordinates stay in the grid's right-handed basis, including negative bricks.
+struct Tile {
+    edge: usize,
+    base: [i32; 3],
+    cells: Vec<u8>,
+}
+impl Tile {
+    fn sample(&self, [x, y, z]: [isize; 3]) -> u8 {
+        let n = self.edge + 2;
+        self.cells[((z + 1) as usize * n + (y + 1) as usize) * n + (x + 1) as usize]
+    }
+    fn new(grid: &VoxelGrid, idx: usize) -> Result<Self, VoxelError> {
+        let b = grid.bricks[idx];
+        let edge = crate::svdag::brick_resolution(grid, &b)?;
+        let base = b.coord.map(|c| i32::from(c) * edge as i32);
+        let n = edge + 2;
+        let mut cells = vec![0; n.pow(3)];
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let [Some(x), Some(y), Some(z)] =
+                        core::array::from_fn(|i| b.coord[i].checked_add([dx, dy, dz][i]))
+                    else {
+                        continue;
+                    };
+                    let key = (crate::morton_brick_key([x, y, z]), b.lod_level);
+                    let Ok(k) = grid.bricks.binary_search_by_key(&key, |e| {
+                        (crate::morton_brick_key(e.coord), e.lod_level)
+                    }) else {
+                        continue;
+                    };
+                    let dense = decode_brick_exact(grid, k)?;
+                    let span = |d| match d {
+                        -1 => 0..1,
+                        0 => 1..edge + 1,
+                        _ => edge + 1..edge + 2,
+                    };
+                    let local = |v: usize| (v + edge - 1) % edge;
+                    let xs = span(dx);
+                    for z in span(dz) {
+                        for y in span(dy) {
+                            let dst = (z * n + y) * n + xs.start;
+                            let src = (local(z) * edge + local(y)) * edge + local(xs.start);
+                            cells[dst..dst + xs.len()].copy_from_slice(&dense[src..src + xs.len()]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self { edge, base, cells })
+    }
+}
+
+fn selected(
+    grid: &VoxelGrid,
+    index: Option<usize>,
+) -> Result<(f32, impl Iterator<Item = usize> + '_), VoxelError> {
+    let lod = if let Some(i) = index {
+        let b = grid.bricks.get(i).ok_or(VoxelError::InvalidAttrBounds)?;
+        crate::svdag::brick_resolution(grid, b)?;
+        b.lod_level
+    } else {
+        0
+    };
+    let vs = grid.voxel_size_m * (1u32 << lod) as f32;
+    Ok((
+        vs,
+        grid.bricks
+            .iter()
+            .enumerate()
+            .filter(move |(i, b)| index.map_or(b.lod_level == 0, |k| k == *i))
+            .map(|(i, _)| i),
+    ))
+}
+
+/// Average the crossing midpoints of the 12 primal edges around a dual vertex.
+fn vertex(tile: &Tile, c: [isize; 3]) -> ([f32; 3], u16) {
+    let corners: [u8; 8] = core::array::from_fn(|i| {
+        tile.sample(core::array::from_fn(|k| c[k] - 1 + ((i >> k) & 1) as isize))
+    });
+    let mut sum = [0.; 3];
+    let mut count = 0.;
+    for a in 0..8 {
+        for bit in [1, 2, 4] {
+            if a & bit == 0 && corners[a] != corners[a | bit] {
+                for (k, s) in sum.iter_mut().enumerate() {
+                    *s += (((a >> k) & 1) + (((a | bit) >> k) & 1)) as f32 * 0.5;
+                }
+                count += 1.;
+            }
+        }
+    }
+    (
+        sum.map(|s| s / count - 0.5),
+        u16::from(corners.into_iter().find(|&v| v != 0).unwrap_or(0)),
+    )
+}
+
+/// Mesh every LOD0 brick by default. Share seam vertices before smoothing.
 pub fn extract_surface_nets(
     grid: &VoxelGrid,
     opts: &SurfaceNetsOptions,
 ) -> Result<IndexedMesh, VoxelError> {
-    if grid.bricks.is_empty() {
-        return Ok(IndexedMesh::default());
-    }
-    let bi = opts.brick_index.unwrap_or(0);
-    let dense = decode_brick_exact(grid, bi)?;
-    let edge = grid.brick_edge as usize;
-    let vs = grid.voxel_size_m;
-    let b = grid.bricks[bi];
-    let ox = grid.origin_xyz_m[0] + f32::from(b.coord[0]) * (edge as f32) * vs;
-    let oy = grid.origin_xyz_m[1] + f32::from(b.coord[1]) * (edge as f32) * vs;
-    let oz = grid.origin_xyz_m[2] + f32::from(b.coord[2]) * (edge as f32) * vs;
-
-    let sample = |x: isize, y: isize, z: isize| -> u8 {
-        if x < 0 || y < 0 || z < 0 || x >= edge as isize || y >= edge as isize || z >= edge as isize
-        {
-            0
-        } else {
-            dense[(z as usize * edge + y as usize) * edge + x as usize]
-        }
-    };
-
-    // Dual cell grid spans `(edge + 1)^3` corners between voxels `v - 1` and `v`.
-    let ddim = edge + 1;
-    let mut cell_to_vert = vec![u32::MAX; ddim * ddim * ddim];
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut cell_coords: Vec<[usize; 3]> = Vec::new();
-    let mut mat_ids: Vec<u16> = Vec::new();
-
-    // Phase 1: classify active dual cells (containing >= 2 distinct label values among 8 corners).
-    for cz in 0..ddim {
-        for cy in 0..ddim {
-            for cx in 0..ddim {
-                let mut corners = [0u8; 8];
-                let mut first = 0u8;
-                let mut active = false;
-                let mut sum = [0.0_f32; 3];
-                let mut cross_cnt = 0.0_f32;
-                let mut dom_mat = 0u8;
-                for (i, slot) in corners.iter_mut().enumerate() {
-                    let dx = (i & 1) as isize;
-                    let dy = ((i >> 1) & 1) as isize;
-                    let dz = ((i >> 2) & 1) as isize;
-                    let v = sample(
-                        cx as isize - 1 + dx,
-                        cy as isize - 1 + dy,
-                        cz as isize - 1 + dz,
-                    );
-                    *slot = v;
-                    if i == 0 {
-                        first = v;
-                    } else if v != first {
-                        active = true;
-                    }
-                    if v != 0 && dom_mat == 0 {
-                        dom_mat = v;
-                    }
-                }
-                if !active {
-                    continue;
-                }
-                // Average crossing midpoints on the 12 cube edges (classic Surface Nets placement).
-                let cube_edges: [(usize, usize); 12] = [
-                    (0, 1),
-                    (2, 3),
-                    (4, 5),
-                    (6, 7),
-                    (0, 2),
-                    (1, 3),
-                    (4, 6),
-                    (5, 7),
-                    (0, 4),
-                    (1, 5),
-                    (2, 6),
-                    (3, 7),
-                ];
-                for &(a, c) in &cube_edges {
-                    if corners[a] != corners[c] {
-                        let pa = [(a & 1) as f32, ((a >> 1) & 1) as f32, ((a >> 2) & 1) as f32];
-                        let pc = [(c & 1) as f32, ((c >> 1) & 1) as f32, ((c >> 2) & 1) as f32];
-                        sum[0] += 0.5 * (pa[0] + pc[0]);
-                        sum[1] += 0.5 * (pa[1] + pc[1]);
-                        sum[2] += 0.5 * (pa[2] + pc[2]);
-                        cross_cnt += 1.0;
-                    }
-                }
-                let inv = if cross_cnt > 0.0 {
-                    1.0 / cross_cnt
-                } else {
-                    0.5
-                };
-                let vid = positions.len() as u32;
-                cell_to_vert[(cz * ddim + cy) * ddim + cx] = vid;
-                positions.push([
-                    ox + (cx as f32 - 0.5 + sum[0] * inv) * vs,
-                    oy + (cy as f32 - 0.5 + sum[1] * inv) * vs,
-                    oz + (cz as f32 - 0.5 + sum[2] * inv) * vs,
-                ]);
-                cell_coords.push([cx, cy, cz]);
-                mat_ids.push(u16::from(dom_mat));
-            }
-        }
-    }
-
-    // Phase 2: emit shared quads across label-transition primal edges.
+    let (vs, indices_to_visit) = selected(grid, opts.brick_index)?;
+    let [ox, oy, oz] = grid.origin_xyz_m;
+    let mut positions = Vec::new();
+    let mut cell_coords = Vec::new();
+    let mut mat_ids = Vec::new();
     let mut indices = Vec::new();
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); positions.len()];
-    let mut raw_quads = 0usize;
-
-    let mut add_quad = |q: [u32; 4], flip: bool| {
-        if q.contains(&u32::MAX) {
-            return;
-        }
-        raw_quads += 1;
-        let ordered = if flip { [q[0], q[3], q[2], q[1]] } else { q };
-        indices.extend_from_slice(&[ordered[0], ordered[1], ordered[2]]);
-        indices.extend_from_slice(&[ordered[0], ordered[2], ordered[3]]);
-        for i in 0..4 {
-            let a = ordered[i] as usize;
-            let b = ordered[(i + 1) % 4];
-            if !adj[a].contains(&b) {
-                adj[a].push(b);
-            }
-            if !adj[b as usize].contains(&(a as u32)) {
-                adj[b as usize].push(a as u32);
-            }
-        }
-    };
-
-    for z in 0..edge {
-        for y in 0..edge {
-            for x in 0..edge {
-                let v0 = sample(x as isize, y as isize, z as isize);
-                // X-axis edge `(x, y, z) -> (x+1, y, z)`
-                let vx = sample(x as isize + 1, y as isize, z as isize);
-                if v0 != vx && y > 0 && z > 0 {
-                    let q = [
-                        cell_to_vert[(z * ddim + y) * ddim + (x + 1)],
-                        cell_to_vert[(z * ddim + (y + 1)) * ddim + (x + 1)],
-                        cell_to_vert[((z + 1) * ddim + (y + 1)) * ddim + (x + 1)],
-                        cell_to_vert[((z + 1) * ddim + y) * ddim + (x + 1)],
-                    ];
-                    add_quad(q, v0 < vx);
-                }
-                // Y-axis edge
-                let vy = sample(x as isize, y as isize + 1, z as isize);
-                if v0 != vy && x > 0 && z > 0 {
-                    let q = [
-                        cell_to_vert[(z * ddim + (y + 1)) * ddim + x],
-                        cell_to_vert[((z + 1) * ddim + (y + 1)) * ddim + x],
-                        cell_to_vert[((z + 1) * ddim + (y + 1)) * ddim + (x + 1)],
-                        cell_to_vert[(z * ddim + (y + 1)) * ddim + (x + 1)],
-                    ];
-                    add_quad(q, v0 < vy);
-                }
-                // Z-axis edge
-                let vz = sample(x as isize, y as isize, z as isize + 1);
-                if v0 != vz && x > 0 && y > 0 {
-                    let q = [
-                        cell_to_vert[((z + 1) * ddim + y) * ddim + x],
-                        cell_to_vert[((z + 1) * ddim + y) * ddim + (x + 1)],
-                        cell_to_vert[((z + 1) * ddim + (y + 1)) * ddim + (x + 1)],
-                        cell_to_vert[((z + 1) * ddim + (y + 1)) * ddim + x],
-                    ];
-                    add_quad(q, v0 < vz);
+    let mut adj: Vec<Vec<u32>> = Vec::new();
+    let mut vertices = BTreeMap::new();
+    for idx in indices_to_visit {
+        let tile = Tile::new(grid, idx)?;
+        let n = tile.edge as isize;
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let p = [x, y, z];
+                    let m = tile.sample(p);
+                    if m == 0 {
+                        continue;
+                    }
+                    for axis in 0..3 {
+                        for sign in [-1, 1] {
+                            let mut near = p;
+                            near[axis] += sign;
+                            let other = tile.sample(near);
+                            // The larger label owns each transition, including negative boundary faces.
+                            if m <= other {
+                                continue;
+                            }
+                            let mut q = [0; 4];
+                            for (dst, (du, dv)) in
+                                q.iter_mut().zip([(0, 0), (1, 0), (1, 1), (0, 1)])
+                            {
+                                let mut c = p;
+                                c[axis] += isize::from(sign > 0);
+                                c[(axis + 1) % 3] += du;
+                                c[(axis + 2) % 3] += dv;
+                                let global: [i32; 3] =
+                                    core::array::from_fn(|k| tile.base[k] + c[k] as i32);
+                                *dst = *vertices.entry(global).or_insert_with(|| {
+                                    let id = positions.len() as u32;
+                                    let (delta, mat) = vertex(&tile, c);
+                                    positions.push(core::array::from_fn(|k| {
+                                        grid.origin_xyz_m[k] + (global[k] as f32 + delta[k]) * vs
+                                    }));
+                                    cell_coords.push(global);
+                                    mat_ids.push(mat);
+                                    adj.push(Vec::new());
+                                    id
+                                });
+                            }
+                            if sign < 0 {
+                                q.swap(1, 3);
+                            }
+                            indices.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+                            for k in 0..4 {
+                                let a = q[k];
+                                let b = q[(k + 1) % 4];
+                                if !adj[a as usize].contains(&b) {
+                                    adj[a as usize].push(b);
+                                    adj[b as usize].push(a);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-
+    let raw_quads = indices.len() / 6;
     // Deterministic double-buffered constrained Laplacian smoothing (independent of thread count).
     let lam = opts.smooth_lambda.clamp(0.0, 0.5);
     if opts.smooth_iterations > 0 && lam > 0.0 && !positions.is_empty() {
@@ -238,7 +237,7 @@ fn smooth_vertex(
     i: usize,
     positions: &[[f32; 3]],
     adj: &[Vec<u32>],
-    cell_coords: &[[usize; 3]],
+    cell_coords: &[[i32; 3]],
     ox: f32,
     oy: f32,
     oz: f32,
@@ -310,38 +309,7 @@ pub fn extract_greedy_mesh(
     grid: &VoxelGrid,
     opts: &GreedyMeshOptions,
 ) -> Result<IndexedMesh, VoxelError> {
-    if grid.bricks.is_empty() {
-        return Ok(IndexedMesh::default());
-    }
-    let bi = opts.brick_index.unwrap_or(0);
-    let dense = decode_brick_exact(grid, bi)?;
-    let edge = grid.brick_edge as usize;
-    let vs = grid.voxel_size_m;
-    let b = grid.bricks[bi];
-    let ox = grid.origin_xyz_m[0] + f32::from(b.coord[0]) * (edge as f32) * vs;
-    let oy = grid.origin_xyz_m[1] + f32::from(b.coord[1]) * (edge as f32) * vs;
-    let oz = grid.origin_xyz_m[2] + f32::from(b.coord[2]) * (edge as f32) * vs;
-
-    // 1-voxel-padded `u64` occupancy bitgrid for O(1) neighbor tests.
-    let pad = edge + 2;
-    let total_cells = pad * pad * pad;
-    let mut occ = vec![0u64; total_cells.div_ceil(64)];
-    let bit_idx = |x: usize, y: usize, z: usize| (z * pad + y) * pad + x;
-    for z in 0..edge {
-        for y in 0..edge {
-            for x in 0..edge {
-                if dense[(z * edge + y) * edge + x] != 0 {
-                    let id = bit_idx(x + 1, y + 1, z + 1);
-                    occ[id >> 6] |= 1u64 << (id & 63);
-                }
-            }
-        }
-    }
-    let is_occ = |x: isize, y: isize, z: isize| -> bool {
-        let id = bit_idx((x + 1) as usize, (y + 1) as usize, (z + 1) as usize);
-        (occ[id >> 6] >> (id & 63)) & 1 != 0
-    };
-
+    let (vs, indices_to_visit) = selected(grid, opts.brick_index)?;
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut colors = Vec::new();
@@ -351,140 +319,145 @@ pub fn extract_greedy_mesh(
     let mut raw_quads = 0usize;
     let mut emitted_quads = 0usize;
 
-    // Sweep 6 faces: `(axis, sign)`.
-    for axis in 0..3usize {
-        let u = (axis + 1) % 3;
-        let v = (axis + 2) % 3;
-        for &sign in &[-1isize, 1isize] {
-            let mut nrm = [0.0_f32; 3];
-            nrm[axis] = sign as f32;
-            let mut mask = vec![(0u8, 0u8); edge * edge]; // (mat_id, packed_4corner_ao)
+    for idx in indices_to_visit {
+        let tile = Tile::new(grid, idx)?;
+        let edge = tile.edge;
+        let [ox, oy, oz] =
+            core::array::from_fn(|k| grid.origin_xyz_m[k] + tile.base[k] as f32 * vs);
+        let is_occ = |x, y, z| tile.sample([x, y, z]) != 0;
+        // Sweep 6 faces: `(axis, sign)`.
+        for axis in 0..3usize {
+            let u = (axis + 1) % 3;
+            let v = (axis + 2) % 3;
+            for &sign in &[-1isize, 1isize] {
+                let mut nrm = [0.0_f32; 3];
+                nrm[axis] = sign as f32;
+                let mut mask = vec![(0u8, 0u8); edge * edge]; // (mat_id, packed_4corner_ao)
 
-            for d in 0..edge {
-                mask.fill((0, 0));
-                for j in 0..edge {
-                    for i in 0..edge {
-                        let mut p = [0isize; 3];
-                        p[axis] = d as isize;
-                        p[u] = i as isize;
-                        p[v] = j as isize;
-                        let mat =
-                            dense[(p[2] as usize * edge + p[1] as usize) * edge + p[0] as usize];
-                        if mat == 0 {
-                            continue;
+                for d in 0..edge {
+                    mask.fill((0, 0));
+                    for j in 0..edge {
+                        for i in 0..edge {
+                            let mut p = [0isize; 3];
+                            p[axis] = d as isize;
+                            p[u] = i as isize;
+                            p[v] = j as isize;
+                            let mat = tile.sample(p);
+                            if mat == 0 {
+                                continue;
+                            }
+                            let mut np = p;
+                            np[axis] += sign;
+                            if is_occ(np[0], np[1], np[2]) {
+                                continue;
+                            }
+                            raw_quads += 1;
+                            let packed_ao = if opts.compute_ao {
+                                pack_face_ao(np, u, v, &is_occ)
+                            } else {
+                                0xFF
+                            };
+                            mask[j * edge + i] = (mat, packed_ao);
                         }
-                        let mut np = p;
-                        np[axis] += sign;
-                        if is_occ(np[0], np[1], np[2]) {
-                            continue;
-                        }
-                        raw_quads += 1;
-                        let packed_ao = if opts.compute_ao {
-                            pack_face_ao(np, u, v, &is_occ)
-                        } else {
-                            0xFF
-                        };
-                        mask[j * edge + i] = (mat, packed_ao);
                     }
-                }
 
-                // 2D greedy rectangle merge over `(mat, packed_ao)`.
-                let mut used = vec![false; edge * edge];
-                for j in 0..edge {
-                    let mut i = 0usize;
-                    while i < edge {
-                        let key = mask[j * edge + i];
-                        if key.0 == 0 || used[j * edge + i] {
-                            i += 1;
-                            continue;
-                        }
-                        let mut w = 1usize;
-                        while i + w < edge
-                            && !used[j * edge + i + w]
-                            && mask[j * edge + i + w] == key
-                        {
-                            w += 1;
-                        }
-                        let mut h = 1usize;
-                        'grow: while j + h < edge {
-                            for k in 0..w {
-                                let idx = (j + h) * edge + i + k;
-                                if used[idx] || mask[idx] != key {
-                                    break 'grow;
+                    // 2D greedy rectangle merge over `(mat, packed_ao)`.
+                    let mut used = vec![false; edge * edge];
+                    for j in 0..edge {
+                        let mut i = 0usize;
+                        while i < edge {
+                            let key = mask[j * edge + i];
+                            if key.0 == 0 || used[j * edge + i] {
+                                i += 1;
+                                continue;
+                            }
+                            let mut w = 1usize;
+                            while i + w < edge
+                                && !used[j * edge + i + w]
+                                && mask[j * edge + i + w] == key
+                            {
+                                w += 1;
+                            }
+                            let mut h = 1usize;
+                            'grow: while j + h < edge {
+                                for k in 0..w {
+                                    let idx = (j + h) * edge + i + k;
+                                    if used[idx] || mask[idx] != key {
+                                        break 'grow;
+                                    }
+                                }
+                                h += 1;
+                            }
+                            for dj in 0..h {
+                                for di in 0..w {
+                                    used[(j + dj) * edge + i + di] = true;
                                 }
                             }
-                            h += 1;
-                        }
-                        for dj in 0..h {
-                            for di in 0..w {
-                                used[(j + dj) * edge + i + di] = true;
+
+                            let plane = if sign > 0 { d + 1 } else { d } as f32;
+                            let mut p0 = [0.0_f32; 3];
+                            let mut p1 = [0.0_f32; 3];
+                            let mut p2 = [0.0_f32; 3];
+                            let mut p3 = [0.0_f32; 3];
+                            p0[axis] = plane;
+                            p1[axis] = plane;
+                            p2[axis] = plane;
+                            p3[axis] = plane;
+                            p0[u] = i as f32;
+                            p0[v] = j as f32;
+                            p1[u] = (i + w) as f32;
+                            p1[v] = j as f32;
+                            p2[u] = (i + w) as f32;
+                            p2[v] = (j + h) as f32;
+                            p3[u] = i as f32;
+                            p3[v] = (j + h) as f32;
+
+                            let base = positions.len() as u32;
+                            let rgba = grid
+                                .palette
+                                .get(usize::from(key.0))
+                                .map(|e| e.rgba)
+                                .unwrap_or([200, 200, 200, 255]);
+                            let ao_corners = [
+                                key.1 & 3,
+                                (key.1 >> 2) & 3,
+                                (key.1 >> 4) & 3,
+                                (key.1 >> 6) & 3,
+                            ];
+                            for (pt, &av) in [p0, p1, p2, p3].iter().zip(ao_corners.iter()) {
+                                positions.push([ox + pt[0] * vs, oy + pt[1] * vs, oz + pt[2] * vs]);
+                                normals.push(nrm);
+                                colors.push(rgba);
+                                material_ids.push(u16::from(key.0));
+                                ao_out.push(av);
                             }
+                            if sign > 0 {
+                                indices.extend_from_slice(&[
+                                    base,
+                                    base + 1,
+                                    base + 2,
+                                    base,
+                                    base + 2,
+                                    base + 3,
+                                ]);
+                            } else {
+                                indices.extend_from_slice(&[
+                                    base,
+                                    base + 2,
+                                    base + 1,
+                                    base,
+                                    base + 3,
+                                    base + 2,
+                                ]);
+                            }
+                            emitted_quads += 1;
+                            i += w;
                         }
-
-                        let plane = if sign > 0 { d + 1 } else { d } as f32;
-                        let mut p0 = [0.0_f32; 3];
-                        let mut p1 = [0.0_f32; 3];
-                        let mut p2 = [0.0_f32; 3];
-                        let mut p3 = [0.0_f32; 3];
-                        p0[axis] = plane;
-                        p1[axis] = plane;
-                        p2[axis] = plane;
-                        p3[axis] = plane;
-                        p0[u] = i as f32;
-                        p0[v] = j as f32;
-                        p1[u] = (i + w) as f32;
-                        p1[v] = j as f32;
-                        p2[u] = (i + w) as f32;
-                        p2[v] = (j + h) as f32;
-                        p3[u] = i as f32;
-                        p3[v] = (j + h) as f32;
-
-                        let base = positions.len() as u32;
-                        let rgba = grid
-                            .palette
-                            .get(usize::from(key.0))
-                            .map(|e| e.rgba)
-                            .unwrap_or([200, 200, 200, 255]);
-                        let ao_corners = [
-                            key.1 & 3,
-                            (key.1 >> 2) & 3,
-                            (key.1 >> 4) & 3,
-                            (key.1 >> 6) & 3,
-                        ];
-                        for (pt, &av) in [p0, p1, p2, p3].iter().zip(ao_corners.iter()) {
-                            positions.push([ox + pt[0] * vs, oy + pt[1] * vs, oz + pt[2] * vs]);
-                            normals.push(nrm);
-                            colors.push(rgba);
-                            material_ids.push(u16::from(key.0));
-                            ao_out.push(av);
-                        }
-                        if sign > 0 {
-                            indices.extend_from_slice(&[
-                                base,
-                                base + 1,
-                                base + 2,
-                                base,
-                                base + 2,
-                                base + 3,
-                            ]);
-                        } else {
-                            indices.extend_from_slice(&[
-                                base,
-                                base + 2,
-                                base + 1,
-                                base,
-                                base + 3,
-                                base + 2,
-                            ]);
-                        }
-                        emitted_quads += 1;
-                        i += w;
                     }
                 }
             }
         }
     }
-
     Ok(IndexedMesh {
         positions,
         normals,

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::crc32c::crc32c;
 use crate::error::VoxelError;
 use crate::rans::{decode_recoil_rans, encode_recoil_rans};
-use crate::svdag::morton_brick_key;
+use crate::svdag::{morton_brick_key, validate_bricks};
 use crate::types::{
     BrickEntry, ChannelMode, CoordFrame, EncodeOptions, FillState, Node12, PaletteEntry, VoxelGrid,
 };
@@ -85,6 +85,13 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
         return Err(VoxelError::LimitExceeded);
     }
 
+    if grid.channel_mode != ChannelMode::PaletteU8 {
+        return Err(VoxelError::InvalidChannelMode(grid.channel_mode as u8));
+    }
+    if opts.include_normals {
+        return Err(VoxelError::InvalidFlags(FLAG_HAS_NORMALS));
+    }
+    validate_bricks(grid)?;
     // Verify strictly ascending Morton + LOD brick directory ordering.
     for w in grid.bricks.windows(2) {
         let k0 = (morton_brick_key(w[0].coord), w[0].lod_level);
@@ -133,26 +140,30 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
     }
 
     let attr_raw_len = grid.attr_bytes.len() as u64;
-    let attr_encoded = if opts.compress_rans {
-        encode_recoil_rans(&grid.attr_bytes, opts.split_interval)
-    } else {
-        grid.attr_bytes.clone()
-    };
-
     let uncompressed_bytes = (dir_bytes.len() as u64)
         .saturating_add(pal_bytes.len() as u64)
         .saturating_add(dag_bytes.len() as u64)
         .saturating_add(leaf_bytes.len() as u64)
         .saturating_add(attr_raw_len);
-    if uncompressed_bytes > MAX_DECOMPRESSED_BYTES {
+    if uncompressed_bytes + (grid.dag_nodes.len() * (size_of::<Node12>() - NODE12_SIZE)) as u64
+        > MAX_DECOMPRESSED_BYTES
+    {
         return Err(VoxelError::LimitExceeded);
     }
 
+    let compressed = opts
+        .compress_rans
+        .then(|| encode_recoil_rans(&grid.attr_bytes, opts.split_interval))
+        .filter(|data| {
+            grid.attr_bytes.len() <= crate::RATIO_FLOOR_BYTES
+                || grid.attr_bytes.len() <= data.len().saturating_mul(crate::MAX_EXPANSION_RATIO)
+        });
+    let attr_encoded = compressed.as_deref().unwrap_or(&grid.attr_bytes);
     let mut flags = 0u8;
     if grid.svdag_dedup {
         flags |= FLAG_SVDAG_DEDUP;
     }
-    if opts.compress_rans {
+    if compressed.is_some() {
         flags |= FLAG_RECOIL_RANS;
     }
     if grid.lod_levels > 1 {
@@ -160,9 +171,6 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
     }
     if !grid.palette.is_empty() {
         flags |= FLAG_HAS_PALETTE;
-    }
-    if opts.include_normals {
-        flags |= FLAG_HAS_NORMALS;
     }
 
     let payload_len = (SECTION_TABLE_SIZE as u64)
@@ -182,7 +190,7 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
     payload.extend_from_slice(&pal_bytes);
     payload.extend_from_slice(&dag_bytes);
     payload.extend_from_slice(&leaf_bytes);
-    payload.extend_from_slice(&attr_encoded);
+    payload.extend_from_slice(attr_encoded);
 
     let payload_crc = crc32c(&payload);
     let mut out = Vec::with_capacity(SVP1_HEADER_SIZE + payload.len());
@@ -213,6 +221,13 @@ pub fn encode_svp1(grid: &VoxelGrid, opts: &EncodeOptions) -> Result<Vec<u8>, Vo
     Ok(out)
 }
 
+fn reserve<T>(n: usize) -> Result<Vec<T>, VoxelError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|_| VoxelError::LimitExceeded)?;
+    Ok(v)
+}
+
 /// Strictly parse, CRC32C-verify, and decode an `SVP1` buffer.
 pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
     if bytes.len() < SVP1_HEADER_SIZE {
@@ -233,8 +248,11 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
     }
     let channel_mode =
         ChannelMode::from_u8(bytes[6]).ok_or(VoxelError::InvalidChannelMode(bytes[6]))?;
+    if channel_mode != ChannelMode::PaletteU8 {
+        return Err(VoxelError::InvalidChannelMode(bytes[6]));
+    }
     let flags = bytes[7];
-    if flags & !0x1F != 0 {
+    if flags & !0x0F != 0 {
         return Err(VoxelError::InvalidFlags(flags));
     }
     let voxel_size_m = read_f32(bytes, 8)?;
@@ -313,13 +331,39 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
     off += leaf_len as usize;
     let attr_slice = &payload[off..off + attr_len as usize];
 
-    let attr_bytes = if flags & FLAG_RECOIL_RANS != 0 {
-        decode_recoil_rans(attr_slice, MAX_DECOMPRESSED_BYTES as usize)?
+    // Check both the serialized total and the in-memory footprint (Node12 has padding).
+    // The checked section sum above bounds every offset and conversion to usize.
+    let fixed = sum - SECTION_TABLE_SIZE as u64 - attr_len;
+    let raw = if flags & FLAG_RECOIL_RANS != 0 {
+        if attr_slice.len() < 4 {
+            return Err(VoxelError::MalformedRans);
+        }
+        u64::from(read_u32(attr_slice, 0))
     } else {
-        attr_slice.to_vec()
+        attr_len
+    };
+    let actual = fixed.checked_add(raw).ok_or(VoxelError::LimitExceeded)?;
+    let padding = u64::from(dag_node_count) * (size_of::<Node12>() - NODE12_SIZE) as u64;
+    if actual
+        .checked_add(padding)
+        .is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
+    {
+        return Err(VoxelError::LimitExceeded);
+    }
+    if actual != uncompressed_bytes {
+        return Err(VoxelError::LengthMismatch);
+    }
+    let attr_bytes = if flags & FLAG_RECOIL_RANS != 0 {
+        decode_recoil_rans(attr_slice, raw as usize)?
+    } else {
+        {
+            let mut v = reserve(raw as usize)?;
+            v.extend_from_slice(attr_slice);
+            v
+        }
     };
 
-    let mut bricks = Vec::with_capacity(brick_count as usize);
+    let mut bricks = reserve(brick_count as usize)?;
     let mut prev_key: Option<(u64, u8)> = None;
     for i in 0..(brick_count as usize) {
         let bo = i * BRICK_ENTRY_SIZE;
@@ -331,6 +375,9 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         let fill_state = FillState::from_u8(dir_slice[bo + 6])
             .ok_or(VoxelError::InvalidFlags(dir_slice[bo + 6]))?;
         let lod_level = dir_slice[bo + 7];
+        if lod_level >= lod_levels {
+            return Err(VoxelError::InvalidLodLevels(lod_level));
+        }
         let root_node_or_mat = read_u32(dir_slice, bo + 8);
         let attr_start = read_u32(dir_slice, bo + 12);
         let b_attr_len = read_u32(dir_slice, bo + 16);
@@ -365,7 +412,7 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         });
     }
 
-    let mut palette = Vec::with_capacity(palette_count as usize);
+    let mut palette = reserve(palette_count as usize)?;
     for i in 0..(palette_count as usize) {
         let po = i * PALETTE_ENTRY_SIZE;
         let mut entry = [0u8; 8];
@@ -373,18 +420,18 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         palette.push(PaletteEntry::from_le_bytes(entry));
     }
 
-    let mut dag_nodes = Vec::with_capacity(dag_node_count as usize);
+    let mut dag_nodes = reserve(dag_node_count as usize)?;
     for i in 0..(dag_node_count as usize) {
         let no = i * NODE12_SIZE;
         dag_nodes.push(Node12::from_le_bytes(&dag_slice[no..no + 12]));
     }
 
-    let mut leaf_occ = Vec::with_capacity((leaf_len / 8) as usize);
+    let mut leaf_occ = reserve((leaf_len / 8) as usize)?;
     for i in 0..((leaf_len / 8) as usize) {
         leaf_occ.push(read_u64(leaf_slice, i * 8));
     }
 
-    Ok(VoxelGrid {
+    let grid = VoxelGrid {
         brick_edge,
         channel_mode,
         coord_frame,
@@ -398,5 +445,7 @@ pub fn decode_svp1(bytes: &[u8]) -> Result<VoxelGrid, VoxelError> {
         dag_nodes,
         leaf_occ,
         attr_bytes,
-    })
+    };
+    validate_bricks(&grid)?;
+    Ok(grid)
 }

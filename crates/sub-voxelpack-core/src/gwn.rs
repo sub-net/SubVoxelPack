@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 use core::f64::consts::PI;
-use libm::{atan2, ceil, floor, round, sqrt};
+use libm::{atan2, ceil, round, sqrt};
 
 use crate::error::VoxelError;
 use crate::svdag::build_grid_from_dense_bricks;
@@ -210,6 +210,10 @@ impl AntipodalGwnMesh {
     /// decomposition (ray-surface signed crossing count + boundary solid-angle integral).
     pub fn winding_number(&self, p: [f32; 3]) -> f32 {
         let q = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+        self.winding_f64(q) as f32
+    }
+
+    fn winding_f64(&self, q: DVec3) -> f64 {
         let mut w = 0.0_f64;
 
         if self.boundary_edges.is_empty() {
@@ -227,7 +231,7 @@ impl AntipodalGwnMesh {
             }
             let _ = &self.edge_bounds;
         }
-        w as f32
+        w
     }
 
     /// Solid-voxelize the mesh onto a sparse brick `VoxelGrid` where `w(p) >= threshold`.
@@ -237,7 +241,11 @@ impl AntipodalGwnMesh {
         threshold: f32,
         opts: &VoxelizeOptions,
     ) -> Result<VoxelGrid, VoxelError> {
-        if self.tris.is_empty() || !voxel_size_m.is_finite() || voxel_size_m <= 0.0 {
+        if !threshold.is_finite()
+            || self.tris.is_empty()
+            || !voxel_size_m.is_finite()
+            || voxel_size_m <= 0.0
+        {
             return Err(VoxelError::InvalidGeometry);
         }
         if opts.brick_edge != 32 && opts.brick_edge != 64 {
@@ -260,6 +268,15 @@ impl AntipodalGwnMesh {
         let mat_u8 = (opts.material_id.clamp(1, 255)) as u8;
         let thr = f64::from(threshold);
 
+        let count = dims.map(|d| d.div_ceil(opts.brick_edge as u32));
+        if count.iter().any(|&d| d > i16::MAX as u32)
+            || count
+                .iter()
+                .try_fold(brick_vol as u64, |n, &d| n.checked_mul(u64::from(d)))
+                .is_none_or(|n| n > crate::MAX_DECOMPRESSED_BYTES)
+        {
+            return Err(VoxelError::LimitExceeded);
+        }
         let bdims = [
             dims[0].div_ceil(opts.brick_edge as u32) as i16,
             dims[1].div_ceil(opts.brick_edge as u32) as i16,
@@ -293,8 +310,8 @@ impl AntipodalGwnMesh {
                                     break;
                                 }
                                 let px = min_p[0] + (vx as f64 + 0.5) * vs;
-                                let w = self.winding_number([px as f32, py as f32, pz as f32]);
-                                if f64::from(w) >= thr {
+                                let w = self.winding_f64([px, py, pz]);
+                                if w >= thr {
                                     buf[(lz * edge + ly) * edge + lx] = mat_u8;
                                     any = true;
                                 }
@@ -309,7 +326,7 @@ impl AntipodalGwnMesh {
         }
 
         let origin = [min_p[0] as f32, min_p[1] as f32, min_p[2] as f32];
-        let _ = floor(0.0);
+
         build_grid_from_dense_bricks(
             opts.brick_edge,
             opts.coord_frame,

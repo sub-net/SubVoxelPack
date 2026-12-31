@@ -47,9 +47,21 @@ typedef struct SubVoxelPackMeshStats {
     size_t emitted_quads;
 } SubVoxelPackMeshStats;
 
+/* Borrowed strings. Never modify or free them. Version is static. The error
+ * buffer lives until thread exit, is local to the calling thread and is
+ * overwritten on each status-returning call. Copy it before the next call. */
 const char *sub_voxelpack_version(void);
 const char *sub_voxelpack_last_error(void);
 
+/* All pointers must be non-null and naturally aligned. Each input must be
+ * readable within one allocation for the call, at most PTRDIFF_MAX bytes.
+ * Positions and indices contain three elements per vertex and triangle,
+ * respectively. Outputs must be exclusively writable and disjoint from one
+ * another and inputs. Outputs are assigned only on success. SVP1 supports
+ * PaletteU8 (mode 0). Mesh statistics cover all full-resolution bricks.
+ * Keep handles live during use. Return each owned grid exactly once with
+ * sub_voxelpack_grid_free and each encoded byte buffer with its original
+ * length to sub_voxelpack_free. Both free functions accept NULL. */
 int32_t sub_voxelpack_decode(const uint8_t *bytes, size_t len, SubVoxelPackGrid **out_grid, SubVoxelPackInfo *out_info);
 int32_t sub_voxelpack_encode(const SubVoxelPackGrid *grid, bool compress_rans, uint8_t **out_bytes, size_t *out_len);
 int32_t sub_voxelpack_voxelize_gwn(const float *positions, size_t vert_count, const uint32_t *indices, size_t tri_count, float voxel_size_m, float threshold, SubVoxelPackGrid **out_grid, SubVoxelPackInfo *out_info);

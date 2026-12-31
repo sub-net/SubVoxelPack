@@ -188,15 +188,6 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         grid.dag_nodes.len(),
         grid.lod_levels
     );
-    #[cfg(feature = "gpu")]
-    {
-        let gpu_nodes = sub_voxelpack_wgpu::pack_nodes_for_gpu(&grid);
-        println!(
-            "gpu_nodes={} ({} bytes baseline WGSL buffer)",
-            gpu_nodes.len(),
-            gpu_nodes.len() * core::mem::size_of::<sub_voxelpack_wgpu::GpuNode12>()
-        );
-    }
     Ok(())
 }
 
@@ -206,6 +197,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         .ok_or("usage: sub-voxelpack verify <file.svp1>")?;
     let bytes = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
     let grid = decode_svp1(&bytes).map_err(|e| e.to_string())?;
+    for i in 0..grid.bricks.len() {
+        decode_brick_exact(&grid, i).map_err(|e| e.to_string())?;
+    }
     println!(
         "verified SVP1: {} bytes, {} bricks",
         bytes.len(),
