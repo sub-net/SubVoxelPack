@@ -1,7 +1,6 @@
 //! Parallel Discrete Surface Nets (`arxiv:2401.14906`) and 2D greedy voxel meshing with
 //! exact 4-corner ambient occlusion.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use libm::sqrt;
@@ -86,6 +85,123 @@ fn selected(
     ))
 }
 
+// Vertex IDs stay in first-seen order. A dense local table covers one brick.
+// Multi-brick seams use an open-addressed table keyed by global cell coords.
+enum VertexIndex {
+    Dense { dim: usize, ids: Vec<u32> },
+    Open(OpenMap),
+}
+
+struct OpenMap {
+    keys: Vec<[i32; 3]>,
+    ids: Vec<u32>,
+    filled: usize,
+}
+
+impl OpenMap {
+    fn new() -> Self {
+        Self::with_cap(1024)
+    }
+
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            keys: vec![[0; 3]; cap],
+            ids: vec![u32::MAX; cap],
+            filled: 0,
+        }
+    }
+
+    fn hash(key: [i32; 3]) -> usize {
+        let mut h = key[0] as u32;
+        h = h.wrapping_mul(0x9E37_79B1) ^ key[1] as u32;
+        h = h.wrapping_mul(0x85EB_CA6B) ^ key[2] as u32;
+        h.wrapping_mul(0xC2B2_AE35) as usize
+    }
+
+    fn slot(&self, key: [i32; 3]) -> usize {
+        let mask = self.ids.len() - 1;
+        let mut i = Self::hash(key) & mask;
+        loop {
+            let id = self.ids[i];
+            if id == u32::MAX || self.keys[i] == key {
+                return i;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn get(&self, key: [i32; 3]) -> Option<u32> {
+        let i = self.slot(key);
+        let id = self.ids[i];
+        (id != u32::MAX).then_some(id)
+    }
+
+    fn insert(&mut self, key: [i32; 3], id: u32) {
+        if (self.filled + 1) * 2 >= self.ids.len() {
+            self.grow();
+        }
+        let i = self.slot(key);
+        if self.ids[i] == u32::MAX {
+            self.keys[i] = key;
+            self.ids[i] = id;
+            self.filled += 1;
+        }
+    }
+
+    fn grow(&mut self) {
+        let old_keys = core::mem::take(&mut self.keys);
+        let old_ids = core::mem::take(&mut self.ids);
+        *self = Self::with_cap(old_ids.len() * 2);
+        for (key, id) in old_keys.into_iter().zip(old_ids) {
+            if id != u32::MAX {
+                let i = self.slot(key);
+                self.keys[i] = key;
+                self.ids[i] = id;
+                self.filled += 1;
+            }
+        }
+    }
+}
+
+impl VertexIndex {
+    fn dense(edge: usize) -> Self {
+        let dim = edge + 1;
+        Self::Dense {
+            dim,
+            ids: vec![u32::MAX; dim * dim * dim],
+        }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        local: [isize; 3],
+        global: [i32; 3],
+        emit: impl FnOnce() -> u32,
+    ) -> u32 {
+        match self {
+            Self::Dense { dim, ids } => {
+                let i = ((local[2] as usize) * *dim + local[1] as usize) * *dim + local[0] as usize;
+                if ids[i] != u32::MAX {
+                    ids[i]
+                } else {
+                    let id = emit();
+                    ids[i] = id;
+                    id
+                }
+            }
+            Self::Open(map) => {
+                if let Some(id) = map.get(global) {
+                    id
+                } else {
+                    let id = emit();
+                    map.insert(global, id);
+                    id
+                }
+            }
+        }
+    }
+}
+
 /// Average the crossing midpoints of the 12 primal edges around a dual vertex.
 fn vertex(tile: &Tile, c: [isize; 3]) -> ([f32; 3], u16) {
     let corners: [u8; 8] = core::array::from_fn(|i| {
@@ -121,10 +237,19 @@ pub fn extract_surface_nets(
     let mut mat_ids = Vec::new();
     let mut indices = Vec::new();
     let mut adj: Vec<Vec<u32>> = Vec::new();
-    let mut vertices = BTreeMap::new();
-    for idx in indices_to_visit {
+    let bricks: Vec<usize> = indices_to_visit.collect();
+    let mut vertices = if bricks.len() <= 1 {
+        None
+    } else {
+        Some(VertexIndex::Open(OpenMap::new()))
+    };
+    for idx in bricks {
         let tile = Tile::new(grid, idx)?;
         let edge = tile.edge;
+        if vertices.is_none() {
+            vertices = Some(VertexIndex::dense(edge));
+        }
+        let vertices = vertices.as_mut().expect("vertex index");
         let stride = edge + 2;
         for z in 0..edge {
             for y in 0..edge {
@@ -154,7 +279,7 @@ pub fn extract_surface_nets(
                                 c[(axis + 2) % 3] += dv;
                                 let global: [i32; 3] =
                                     core::array::from_fn(|k| tile.base[k] + c[k] as i32);
-                                *dst = *vertices.entry(global).or_insert_with(|| {
+                                *dst = vertices.get_or_insert_with(c, global, || {
                                     let id = positions.len() as u32;
                                     let (delta, mat) = vertex(&tile, c);
                                     positions.push(core::array::from_fn(|k| {

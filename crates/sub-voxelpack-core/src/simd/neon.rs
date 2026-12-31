@@ -106,18 +106,6 @@ fn decode_tail(
     Ok(())
 }
 
-pub(super) fn columns(rows: &[u64; 8]) -> [u8; 64] {
-    let mut cols = [0u8; 64];
-    for x in 0..64 {
-        let mut col = 0u8;
-        for (y, &row) in rows.iter().enumerate() {
-            col |= (((row >> x) & 1) as u8) << y;
-        }
-        cols[x] = col;
-    }
-    cols
-}
-
 pub(super) fn angles(p: &crate::gwn::Packet, q: [f64; 3]) -> [f64; 8] {
     let mut result = [0.; 8];
     for start in (0..8).step_by(2) {
@@ -170,7 +158,53 @@ pub(super) fn angles(p: &crate::gwn::Packet, q: [f64; 3]) -> [f64; 8] {
     result
 }
 
-#[cfg(all(target_feature = "crc", target_feature = "aes"))]
+fn has_crc() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_aarch64_feature_detected!("crc")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "crc")
+    }
+}
+
+fn has_aes() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "aes")
+    }
+}
+
+pub(super) fn crc(seed: u32, data: &[u8]) -> Option<u32> {
+    if !has_crc() {
+        return None;
+    }
+    // SAFETY: runtime or compile-time detection confirmed CRC. Folding also
+    // requires AES/PMULL, which the branch checks before fold4.
+    Some(unsafe {
+        if data.len() >= 512 && has_aes() {
+            fold4(seed, data)
+        } else {
+            serial(seed, data)
+        }
+    })
+}
+
+#[target_feature(enable = "crc")]
+fn serial(seed: u32, data: &[u8]) -> u32 {
+    let mut c = !seed;
+    let (blocks, tail) = data.as_chunks::<8>();
+    for block in blocks {
+        c = __crc32cd(c, u64::from_le_bytes(*block));
+    }
+    crate::crc32c::scalar(!c, tail)
+}
+
 const fn factor(bytes: usize) -> u64 {
     let mut x = 1u32;
     let mut i = 33;
@@ -181,13 +215,6 @@ const fn factor(bytes: usize) -> u64 {
     x.reverse_bits() as u64
 }
 
-#[cfg(all(target_feature = "crc", target_feature = "aes"))]
-pub(super) fn crc_fold(seed: u32, data: &[u8]) -> u32 {
-    // SAFETY: crc and aes/pmull are enabled by cfg.
-    unsafe { fold4(seed, data) }
-}
-
-#[cfg(all(target_feature = "crc", target_feature = "aes"))]
 #[target_feature(enable = "crc,aes")]
 fn fold4(seed: u32, data: &[u8]) -> u32 {
     let (chunks, tail) = data.as_chunks::<512>();
@@ -195,26 +222,16 @@ fn fold4(seed: u32, data: &[u8]) -> u32 {
     for chunk in chunks {
         let mut streams = [0u64; 4];
         streams[0] = state;
-        for (i, stream) in streams.iter_mut().enumerate() {
-            for j in (0..128).step_by(8) {
-                let off = i * 128 + j;
-                let word = u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap());
-                // SAFETY: crc enabled on this function.
-                *stream = u64::from(unsafe { __crc32cd(*stream as u32, word) });
+        for (stream, part) in streams.iter_mut().zip(chunk.as_chunks::<128>().0) {
+            for word in part.as_chunks::<8>().0 {
+                *stream = u64::from(__crc32cd(*stream as u32, u64::from_le_bytes(*word)));
             }
         }
         state = combine4(streams);
     }
-    let mut c = !(state as u32);
-    let (blocks, rest) = tail.as_chunks::<8>();
-    for block in blocks {
-        // SAFETY: crc enabled on this function.
-        c = unsafe { __crc32cd(c, u64::from_le_bytes(*block)) };
-    }
-    crate::crc32c::scalar(!c, rest)
+    serial(!(state as u32), tail)
 }
 
-#[cfg(all(target_feature = "crc", target_feature = "aes"))]
 #[target_feature(enable = "crc,aes")]
 fn combine4(streams: [u64; 4]) -> u64 {
     const F: [u64; 3] = [factor(384), factor(256), factor(128)];
@@ -224,12 +241,8 @@ fn combine4(streams: [u64; 4]) -> u64 {
         ^ streams[3]
 }
 
-#[cfg(all(target_feature = "crc", target_feature = "aes"))]
 #[target_feature(enable = "crc,aes")]
 fn shift_crc_factor(crc: u64, mul: u64) -> u64 {
-    // SAFETY: aes/pmull and crc enabled. Product stays in registers.
-    unsafe {
-        let product = vmull_p64(crc, mul);
-        u64::from(__crc32cd(0, product as u64))
-    }
+    let product = vmull_p64(crc, mul);
+    u64::from(__crc32cd(0, product as u64))
 }

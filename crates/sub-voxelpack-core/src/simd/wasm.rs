@@ -81,15 +81,3 @@ fn decode_tail(
     }
     Ok(())
 }
-
-pub(super) fn columns(rows: &[u64; 8]) -> [u8; 64] {
-    let mut cols = [0u8; 64];
-    for x in 0..64 {
-        let mut col = 0u8;
-        for (y, &row) in rows.iter().enumerate() {
-            col |= (((row >> x) & 1) as u8) << y;
-        }
-        cols[x] = col;
-    }
-    cols
-}

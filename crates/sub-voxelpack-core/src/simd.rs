@@ -12,22 +12,10 @@ pub fn crc(seed: u32, data: &[u8]) -> u32 {
     if let Some(result) = x86::crc(seed, data) {
         return result;
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "crc"))]
-    {
-        #[cfg(all(target_feature = "neon", target_feature = "aes"))]
-        if data.len() >= 512 {
-            return neon::crc_fold(seed, data);
-        }
-        use core::arch::aarch64::__crc32cd;
-        let mut c = !seed;
-        let (blocks, tail) = data.as_chunks::<8>();
-        for block in blocks {
-            // SAFETY: crc is enabled by cfg. Input word is loaded by value.
-            c = unsafe { __crc32cd(c, u64::from_le_bytes(*block)) };
-        }
-        return crate::crc32c::scalar(!c, tail);
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    if let Some(result) = neon::crc(seed, data) {
+        return result;
     }
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "crc")))]
     crate::crc32c::scalar(seed, data)
 }
 
@@ -123,29 +111,15 @@ pub fn columns(rows: &[u64; 8]) -> [u8; 64] {
     if let Some(cols) = x86::columns(rows) {
         return cols;
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-    {
-        return neon::columns(rows);
-    }
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        wasm::columns(rows)
-    }
-    #[cfg(not(any(
-        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
-        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    {
-        let mut cols = [0; 64];
-        for (y, &row) in rows.iter().enumerate() {
-            let mut bits = row;
-            while bits != 0 {
-                cols[bits.trailing_zeros() as usize] |= 1 << y;
-                bits &= bits - 1;
-            }
+    let mut cols = [0; 64];
+    for (y, &row) in rows.iter().enumerate() {
+        let mut bits = row;
+        while bits != 0 {
+            cols[bits.trailing_zeros() as usize] |= 1 << y;
+            bits &= bits - 1;
         }
-        cols
     }
+    cols
 }
 
 #[cfg(test)]
@@ -186,10 +160,11 @@ mod simd_parity {
     #[test]
     fn crc_unaligned_and_incremental() {
         assert_eq!(crc(0, b"123456789"), 0xe3069283);
-        let bytes: alloc::vec::Vec<_> = (0..5000).map(|i| (i * 37 + i / 11) as u8).collect();
+        let bytes: alloc::vec::Vec<_> = (0..6000).map(|i| (i * 37 + i / 11) as u8).collect();
         for start in 0..16 {
             for n in [
                 0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 511, 512, 513, 767, 768, 769, 1024, 1536, 4111,
+                5393,
             ] {
                 let data = &bytes[start..start + n];
                 let seed = 0x12345678;
