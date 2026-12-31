@@ -128,9 +128,9 @@ pub fn encode_recoil_rans(data: &[u8], split_interval: usize) -> Vec<u8> {
         let sym = usize::from(data[i]);
         let freq = u32::from(freqs[sym]);
         let start = u32::from(cum[sym]);
-        let x_max = ((RANS_L >> PROB_BITS) << 16) * freq;
+        let x_max = u64::from((RANS_L >> PROB_BITS) << 16) * u64::from(freq);
         let mut x = states[lane];
-        while x >= x_max {
+        while u64::from(x) >= x_max {
             rev_words.push((x & 0xFFFF) as u16);
             x >>= 16;
         }

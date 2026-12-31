@@ -69,6 +69,11 @@ fn svp1_roundtrip_svdag_dedup_and_recoil_rans() {
     assert!(comp.len() < sample.len());
     assert_eq!(decode_recoil_rans(&comp, 16384).unwrap(), sample);
 
+    // Single-symbol stream (freq == 4096) must not overflow x_max.
+    let mono = vec![1u8; 4096];
+    let mono_c = encode_recoil_rans(&mono, 4096);
+    assert_eq!(decode_recoil_rans(&mono_c, 8192).unwrap(), mono);
+
     // SVP1 encode/decode bit-exact round-trip.
     let wire = encode_svp1(&grid, &EncodeOptions::default()).unwrap();
     assert_eq!(&wire[0..4], b"SVP1");
