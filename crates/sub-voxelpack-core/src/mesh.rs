@@ -136,7 +136,10 @@ impl OpenMap {
         (id != u32::MAX).then_some(id)
     }
 
-    fn insert(&mut self, key: [i32; 3], id: u32) {
+    fn insert(&mut self, key: [i32; 3], id: u32) -> Result<(), VoxelError> {
+        if id == u32::MAX {
+            return Err(VoxelError::LimitExceeded);
+        }
         if (self.filled + 1) * 2 >= self.ids.len() {
             self.grow();
         }
@@ -146,6 +149,7 @@ impl OpenMap {
             self.ids[i] = id;
             self.filled += 1;
         }
+        Ok(())
     }
 
     fn grow(&mut self) {
@@ -176,30 +180,40 @@ impl VertexIndex {
         &mut self,
         local: [isize; 3],
         global: [i32; 3],
-        emit: impl FnOnce() -> u32,
-    ) -> u32 {
+        emit: impl FnOnce() -> Result<u32, VoxelError>,
+    ) -> Result<u32, VoxelError> {
         match self {
             Self::Dense { dim, ids } => {
                 let i = ((local[2] as usize) * *dim + local[1] as usize) * *dim + local[0] as usize;
                 if ids[i] != u32::MAX {
-                    ids[i]
+                    Ok(ids[i])
                 } else {
-                    let id = emit();
+                    let id = emit()?;
+                    if id == u32::MAX {
+                        return Err(VoxelError::LimitExceeded);
+                    }
                     ids[i] = id;
-                    id
+                    Ok(id)
                 }
             }
             Self::Open(map) => {
                 if let Some(id) = map.get(global) {
-                    id
+                    Ok(id)
                 } else {
-                    let id = emit();
-                    map.insert(global, id);
-                    id
+                    let id = emit()?;
+                    map.insert(global, id)?;
+                    Ok(id)
                 }
             }
         }
     }
+}
+
+fn next_vertex_id(len: usize) -> Result<u32, VoxelError> {
+    u32::try_from(len)
+        .ok()
+        .filter(|&id| id != u32::MAX)
+        .ok_or(VoxelError::LimitExceeded)
 }
 
 /// Average the crossing midpoints of the 12 primal edges around a dual vertex.
@@ -280,7 +294,7 @@ pub fn extract_surface_nets(
                                 let global: [i32; 3] =
                                     core::array::from_fn(|k| tile.base[k] + c[k] as i32);
                                 *dst = vertices.get_or_insert_with(c, global, || {
-                                    let id = positions.len() as u32;
+                                    let id = next_vertex_id(positions.len())?;
                                     let (delta, mat) = vertex(&tile, c);
                                     positions.push(core::array::from_fn(|k| {
                                         grid.origin_xyz_m[k] + (global[k] as f32 + delta[k]) * vs
@@ -288,8 +302,8 @@ pub fn extract_surface_nets(
                                     cell_coords.push(global);
                                     mat_ids.push(mat);
                                     adj.push(Vec::new());
-                                    id
-                                });
+                                    Ok(id)
+                                })?;
                             }
                             if sign < 0 {
                                 q.swap(1, 3);
@@ -684,4 +698,59 @@ fn pack_face_ao(
         packed |= ao << (ci * 2);
     }
     packed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_u32_max_vertex_id_without_corrupting_lookup() {
+        assert_eq!(next_vertex_id(0), Ok(0));
+        assert_eq!(
+            next_vertex_id(u32::MAX as usize),
+            Err(VoxelError::LimitExceeded)
+        );
+
+        let mut open = OpenMap::new();
+        open.insert([1, 2, 3], 7).unwrap();
+        assert_eq!(
+            open.insert([4, 5, 6], u32::MAX),
+            Err(VoxelError::LimitExceeded)
+        );
+        assert_eq!(open.get([1, 2, 3]), Some(7));
+        assert_eq!(open.get([4, 5, 6]), None);
+
+        let mut dense = VertexIndex::dense(1);
+        assert_eq!(
+            dense.get_or_insert_with([0, 0, 0], [0, 0, 0], || Ok(u32::MAX)),
+            Err(VoxelError::LimitExceeded)
+        );
+        assert_eq!(
+            dense.get_or_insert_with([0, 0, 0], [0, 0, 0], || Ok(3)),
+            Ok(3)
+        );
+        assert_eq!(
+            dense.get_or_insert_with([0, 0, 0], [0, 0, 0], || Ok(9)),
+            Ok(3)
+        );
+
+        let mut seams = VertexIndex::Open(OpenMap::new());
+        assert_eq!(
+            seams.get_or_insert_with([0, 0, 0], [8, 9, 10], || Ok(4)),
+            Ok(4)
+        );
+        assert_eq!(
+            seams.get_or_insert_with([1, 0, 0], [11, 12, 13], || Ok(u32::MAX)),
+            Err(VoxelError::LimitExceeded)
+        );
+        assert_eq!(
+            seams.get_or_insert_with([0, 0, 0], [8, 9, 10], || Ok(99)),
+            Ok(4)
+        );
+        assert_eq!(
+            seams.get_or_insert_with([1, 0, 0], [11, 12, 13], || Ok(5)),
+            Ok(5)
+        );
+    }
 }

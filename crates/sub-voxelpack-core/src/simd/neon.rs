@@ -180,14 +180,26 @@ fn has_aes() -> bool {
     }
 }
 
+fn has_pmull() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        // rustc exposes PMULL through the compile-time `aes` target feature.
+        cfg!(target_feature = "aes")
+    }
+}
+
 pub(super) fn crc(seed: u32, data: &[u8]) -> Option<u32> {
     if !has_crc() {
         return None;
     }
     // SAFETY: runtime or compile-time detection confirmed CRC. Folding also
-    // requires AES/PMULL, which the branch checks before fold4.
+    // requires AES and PMULL, which the branch checks before fold4.
     Some(unsafe {
-        if data.len() >= 512 && has_aes() {
+        if data.len() >= 512 && has_aes() && has_pmull() {
             fold4(seed, data)
         } else {
             serial(seed, data)
