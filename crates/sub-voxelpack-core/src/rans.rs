@@ -293,15 +293,30 @@ pub(crate) fn decode_groups(
     out: &mut [u8],
 ) -> Result<(), VoxelError> {
     let mut words = stream.as_chunks::<2>().0.iter();
-    for group in out.chunks_mut(4) {
+    let (groups, tail) = out.as_chunks_mut::<4>();
+    for group in groups {
         let slots = states.map(|x| lut[(x & 4095) as usize]);
         let next = advance(states, slots);
-        for (i, dst) in group.iter_mut().enumerate() {
+        for i in 0..4 {
+            group[i] = slots[i] as u8;
+            let x = next[i];
+            states[i] = if x < RANS_L {
+                let word = words.next().ok_or(VoxelError::MalformedRans)?;
+                (x << 16) | u32::from(u16::from_le_bytes(*word))
+            } else {
+                x
+            };
+        }
+    }
+    if !tail.is_empty() {
+        let slots = states.map(|x| lut[(x & 4095) as usize]);
+        let next = advance(states, slots);
+        for (i, dst) in tail.iter_mut().enumerate() {
             *dst = slots[i] as u8;
             let x = next[i];
             states[i] = if x < RANS_L {
                 let word = words.next().ok_or(VoxelError::MalformedRans)?;
-                (x << 16) | u32::from(u16::from_le_bytes([word[0], word[1]]))
+                (x << 16) | u32::from(u16::from_le_bytes(*word))
             } else {
                 x
             };

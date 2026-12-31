@@ -109,10 +109,15 @@ pub(super) fn crc(seed: u32, data: &[u8]) -> Option<u32> {
         return None;
     }
     // SAFETY: SSE4.2 checked above, PCLMUL checked before the folding kernel.
+    // VPCLMUL and AVX-512F are checked before the wide combine kernel.
     // Both kernels consume shared slices via safe little-endian loads.
     Some(unsafe {
-        if data.len() >= 768 && has!("pclmulqdq") {
-            fold(seed, data)
+        if data.len() >= 512 && has!("pclmulqdq") {
+            if has!("vpclmulqdq") && has!("avx512f") {
+                fold8_wide(seed, data)
+            } else {
+                fold8(seed, data)
+            }
         } else {
             serial(seed, data)
         }
@@ -144,28 +149,108 @@ const fn factor(bytes: usize) -> i64 {
     x.reverse_bits() as i64
 }
 
+const FOLD8_FACTORS: [i64; 7] = [
+    factor(448),
+    factor(384),
+    factor(320),
+    factor(256),
+    factor(192),
+    factor(128),
+    factor(64),
+];
+
 #[target_feature(enable = "sse4.2,pclmulqdq")]
-fn fold(seed: u32, data: &[u8]) -> u32 {
-    let (chunks, tail) = data.as_chunks::<768>();
-    let mut a = u64::from(!seed);
-    let factors = _mm_set_epi64x(factor(256), factor(512));
-    for chunk in chunks {
-        let mut b = 0;
-        let mut c = 0;
-        for i in (0..256).step_by(8) {
-            let read = |j: usize| u64::from_le_bytes(chunk[j..j + 8].try_into().unwrap());
-            a = _mm_crc32_u64(a, read(i));
-            b = _mm_crc32_u64(b, read(i + 256));
-            c = _mm_crc32_u64(c, read(i + 512));
-        }
-        let pair = _mm_set_epi64x(b as i64, a as i64);
-        let product = _mm_xor_si128(
-            _mm_clmulepi64_si128::<0>(pair, factors),
-            _mm_clmulepi64_si128::<17>(pair, factors),
-        );
-        a = c ^ _mm_crc32_u64(0, _mm_cvtsi128_si64(product) as u64);
+fn shift_crc_factor(crc: u64, mul: i64) -> u64 {
+    let value = _mm_cvtsi64_si128(crc as i64);
+    let factor = _mm_cvtsi64_si128(mul);
+    let product = _mm_clmulepi64_si128::<0>(value, factor);
+    _mm_crc32_u64(0, _mm_cvtsi128_si64(product) as u64)
+}
+
+#[target_feature(enable = "sse4.2,pclmulqdq")]
+fn combine8(streams: [u64; 8]) -> u64 {
+    let mut acc = 0;
+    for (stream, &mul) in streams.iter().zip(FOLD8_FACTORS.iter()) {
+        acc ^= shift_crc_factor(*stream, mul);
     }
-    serial(!(a as u32), tail)
+    acc ^ streams[7]
+}
+
+#[target_feature(enable = "sse4.2,pclmulqdq")]
+fn fold8(seed: u32, data: &[u8]) -> u32 {
+    let (chunks, tail) = data.as_chunks::<512>();
+    let mut state = u64::from(!seed);
+    for chunk in chunks {
+        let mut streams = [0u64; 8];
+        streams[0] = state;
+        for (i, stream) in streams.iter_mut().enumerate() {
+            for j in (0..64).step_by(8) {
+                let off = i * 64 + j;
+                let word = u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap());
+                *stream = _mm_crc32_u64(*stream, word);
+            }
+        }
+        state = combine8(streams);
+    }
+    serial(!(state as u32), tail)
+}
+
+#[target_feature(enable = "sse4.2,pclmulqdq,vpclmulqdq,avx512f")]
+fn fold8_wide(seed: u32, data: &[u8]) -> u32 {
+    let (chunks, tail) = data.as_chunks::<512>();
+    // Zero-extend the CRC seed. Never use an indeterminate cast into YMM/ZMM.
+    let seed_xmm = _mm_cvtsi32_si128(!seed as i32);
+    let seed_ymm = _mm256_zextsi128_si256(seed_xmm);
+    let seed_zmm = _mm512_zextsi128_si512(seed_xmm);
+    let from_ymm = _mm_cvtsi128_si32(_mm256_castsi256_si128(seed_ymm)) as u32;
+    let from_zmm = _mm_cvtsi128_si32(_mm512_castsi512_si128(seed_zmm)) as u32;
+    debug_assert_eq!(from_ymm, from_zmm);
+    let mut state = u64::from(from_zmm);
+    for chunk in chunks {
+        debug_assert_eq!(chunk.len(), 512);
+        let mut streams = [0u64; 8];
+        streams[0] = state;
+        for (i, stream) in streams.iter_mut().enumerate() {
+            for j in (0..64).step_by(8) {
+                let off = i * 64 + j;
+                let word = u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap());
+                *stream = _mm_crc32_u64(*stream, word);
+            }
+        }
+        state = combine8_wide(streams);
+    }
+    serial(!(state as u32), tail)
+}
+
+#[target_feature(enable = "sse4.2,pclmulqdq,vpclmulqdq,avx512f")]
+fn combine8_wide(streams: [u64; 8]) -> u64 {
+    // Pack four CRC values and shift factors into defined ZMM lanes, then
+    // issue one VPCLMULQDQ. High halves stay zero from the stack array.
+    let mut crc_lanes = [0u64; 8];
+    let mut factor_lanes = [0u64; 8];
+    for lane in 0..4 {
+        crc_lanes[lane * 2] = streams[lane];
+        factor_lanes[lane * 2] = FOLD8_FACTORS[lane] as u64;
+    }
+    // SAFETY: both arrays are 64 initialized bytes. loadu/storeu need no alignment.
+    let product = unsafe {
+        let crc = _mm512_loadu_si512(crc_lanes.as_ptr().cast());
+        let fac = _mm512_loadu_si512(factor_lanes.as_ptr().cast());
+        _mm512_clmulepi64_epi128::<0>(crc, fac)
+    };
+    let mut product_lanes = [0u64; 8];
+    // SAFETY: the store fills the exclusive 64-byte array.
+    unsafe {
+        _mm512_storeu_si512(product_lanes.as_mut_ptr().cast(), product);
+    }
+    let mut acc = 0u64;
+    for lane in 0..4 {
+        acc ^= _mm_crc32_u64(0, product_lanes[lane * 2]);
+    }
+    for (i, &mul) in FOLD8_FACTORS.iter().enumerate().skip(4) {
+        acc ^= shift_crc_factor(streams[i], mul);
+    }
+    acc ^ streams[7]
 }
 
 // A flat byte alphabet needs no gathers: bits 4..12 select the

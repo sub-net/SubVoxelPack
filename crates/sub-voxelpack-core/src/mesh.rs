@@ -124,15 +124,17 @@ pub fn extract_surface_nets(
     let mut vertices = BTreeMap::new();
     for idx in indices_to_visit {
         let tile = Tile::new(grid, idx)?;
-        let n = tile.edge as isize;
-        for z in 0..n {
-            for y in 0..n {
-                for x in 0..n {
-                    let p = [x, y, z];
+        let edge = tile.edge;
+        let stride = edge + 2;
+        for z in 0..edge {
+            for y in 0..edge {
+                let row_off = ((z + 1) * stride + (y + 1)) * stride + 1;
+                let mut occ = crate::simd::occupancy(&tile.cells[row_off..row_off + edge]);
+                while occ != 0 {
+                    let x = occ.trailing_zeros() as isize;
+                    occ &= occ - 1;
+                    let p = [x, y as isize, z as isize];
                     let m = tile.sample(p);
-                    if m == 0 {
-                        continue;
-                    }
                     for axis in 0..3 {
                         for sign in [-1, 1] {
                             let mut near = p;

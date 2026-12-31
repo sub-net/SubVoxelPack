@@ -14,6 +14,10 @@ pub fn crc(seed: u32, data: &[u8]) -> u32 {
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "crc"))]
     {
+        #[cfg(all(target_feature = "neon", target_feature = "aes"))]
+        if data.len() >= 512 {
+            return neon::crc_fold(seed, data);
+        }
         use core::arch::aarch64::__crc32cd;
         let mut c = !seed;
         let (blocks, tail) = data.as_chunks::<8>();
@@ -79,9 +83,21 @@ pub fn decode_lanes(
         }
     }
     let lut = crate::rans::build_lut(freqs);
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    if let Some(result) = neon::decode_mixed(states, &lut, stream, out) {
+        return result;
+    }
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(result) = wasm::decode_mixed(states, &lut, stream, out) {
+        return result;
+    }
     crate::rans::decode_groups(states, &lut, stream, out)
 }
 
+#[cfg_attr(
+    all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
 fn scalar_angles(p: &crate::gwn::Packet, q: [f64; 3]) -> [f64; 8] {
     core::array::from_fn(|i| {
         let [a, b, c] = p.map(|v| v.map(|axis| axis[i]));
@@ -94,6 +110,11 @@ pub fn solid_angles(p: &crate::gwn::Packet, q: [f64; 3]) -> [f64; 8] {
     if let Some(angles) = x86::angles(p, q) {
         return angles;
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        neon::angles(p, q)
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
     scalar_angles(p, q)
 }
 
@@ -102,15 +123,29 @@ pub fn columns(rows: &[u64; 8]) -> [u8; 64] {
     if let Some(cols) = x86::columns(rows) {
         return cols;
     }
-    let mut cols = [0; 64];
-    for (y, &row) in rows.iter().enumerate() {
-        let mut bits = row;
-        while bits != 0 {
-            cols[bits.trailing_zeros() as usize] |= 1 << y;
-            bits &= bits - 1;
-        }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return neon::columns(rows);
     }
-    cols
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm::columns(rows)
+    }
+    #[cfg(not(any(
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        let mut cols = [0; 64];
+        for (y, &row) in rows.iter().enumerate() {
+            let mut bits = row;
+            while bits != 0 {
+                cols[bits.trailing_zeros() as usize] |= 1 << y;
+                bits &= bits - 1;
+            }
+        }
+        cols
+    }
 }
 
 #[cfg(test)]
@@ -154,7 +189,7 @@ mod simd_parity {
         let bytes: alloc::vec::Vec<_> = (0..5000).map(|i| (i * 37 + i / 11) as u8).collect();
         for start in 0..16 {
             for n in [
-                0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 767, 768, 769, 1536, 4111,
+                0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 511, 512, 513, 767, 768, 769, 1024, 1536, 4111,
             ] {
                 let data = &bytes[start..start + n];
                 let seed = 0x12345678;
