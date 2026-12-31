@@ -1,0 +1,23 @@
+[package]
+name = "sub-voxelpack-wasm"
+description = "Pure-Rust WebAssembly (wasm-bindgen) bindings for SubVoxelPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "svdag", "wasm", "webassembly"]
+categories = ["graphics", "wasm", "compression"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+simd = ["sub-voxelpack-core/simd"]
+
+[dependencies]
+sub-voxelpack-core = { path = "../sub-voxelpack-core", default-features = false }
+wasm-bindgen = "0.2"

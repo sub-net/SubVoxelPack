@@ -1,0 +1,26 @@
+[package]
+name = "sub-voxelpack-cli"
+description = "Command-line SVP1 codec, Antipodal GWN voxelizer, Surface Nets / greedy mesher, and benchmark tool for SubVoxelPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "svdag", "mesh", "compression", "cli"]
+categories = ["command-line-utilities", "graphics", "compression"]
+
+[[bin]]
+name = "sub-voxelpack"
+path = "src/main.rs"
+
+[features]
+default = ["simd", "parallel"]
+simd = ["sub-voxelpack-core/simd"]
+parallel = ["sub-voxelpack-core/parallel"]
+gpu = ["dep:sub-voxelpack-wgpu"]
+
+[dependencies]
+sub-voxelpack-core = { path = "../sub-voxelpack-core", features = ["std"] }
+sub-voxelpack-wgpu = { path = "../sub-voxelpack-wgpu", optional = true }

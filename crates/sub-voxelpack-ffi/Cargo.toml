@@ -1,0 +1,24 @@
+[package]
+name = "sub-voxelpack-ffi"
+description = "Panic-safe C99 FFI bindings (cdylib + staticlib + rlib) for SubVoxelPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "svdag", "gwn", "ffi", "c99"]
+categories = ["graphics", "compression", "api-bindings"]
+
+[lib]
+name = "sub_voxelpack"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+parallel = ["sub-voxelpack-core/parallel"]
+simd = ["sub-voxelpack-core/std", "sub-voxelpack-core/simd"]
+
+[dependencies]
+sub-voxelpack-core = { path = "../sub-voxelpack-core", features = ["std"] }

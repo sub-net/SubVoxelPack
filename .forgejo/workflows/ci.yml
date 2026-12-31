@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: subvoxelpack-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo fmt --all -- --check
+
+      - name: Check core (no_std, std, simd, parallel), wgpu, and CLI gpu feature
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked --no-default-features -p sub-voxelpack-core
+          cargo check --locked -p sub-voxelpack-core
+          cargo check --locked -p sub-voxelpack-core --features "std,simd,parallel"
+          cargo check --locked -p sub-voxelpack-wgpu
+          cargo check --locked -p sub-voxelpack-cli --features gpu
+
+      - name: Check bare-metal and wasm32 targets (when available)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          targets="$(rustup target list --installed 2>/dev/null || true)"
+          if printf '%s\n' "${targets}" | grep -Fx 'x86_64-unknown-none' >/dev/null; then
+            cargo check --locked --no-default-features -p sub-voxelpack-core --target x86_64-unknown-none
+          else
+            echo "note: x86_64-unknown-none target not installed on runner; skipping bare-metal check"
+          fi
+          if printf '%s\n' "${targets}" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
+            cargo check --locked --no-default-features -p sub-voxelpack-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-voxelpack-wasm --target wasm32-unknown-unknown
+            cargo check --locked -p sub-voxelpack-wgpu --target wasm32-unknown-unknown
+            cargo clippy --locked -p sub-voxelpack-wasm --target wasm32-unknown-unknown -- -D warnings
+          else
+            echo "note: wasm32-unknown-unknown target not installed on runner; skipping wasm32 check"
+          fi
+
+      - name: Clippy
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test workspace, SIMD/parallel, wgpu WGSL validation, and CLI gpu feature
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --no-default-features -p sub-voxelpack-core --no-fail-fast
+          cargo test --locked --workspace --no-fail-fast
+          cargo test --locked -p sub-voxelpack-core --features "std,simd,parallel" --no-fail-fast
+          cargo test --locked -p sub-voxelpack-wgpu --no-fail-fast
+          cargo test --locked -p sub-voxelpack-cli --features gpu --no-fail-fast
+
+      - name: Build release CLI and FFI artifacts
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          cargo build --locked --release -p sub-voxelpack-cli --bin sub-voxelpack
+          cargo build --locked --release -p sub-voxelpack-ffi
+          echo "RELEASE_BIN_DIR=${target_dir}/release" >> "${GITHUB_ENV}"
+
+      - name: CLI smoke and benchmark
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP:-/tmp}/subvoxelpack-ci-cli"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+          cli="${RELEASE_BIN_DIR}/sub-voxelpack"
+          "${cli}" pack --edge 32 --output "${work}/scene.svp1"
+          test -s "${work}/scene.svp1"
+          "${cli}" info "${work}/scene.svp1"
+          "${cli}" verify "${work}/scene.svp1"
+          "${cli}" unpack --input "${work}/scene.svp1"
+          "${cli}" voxelize --voxel-size 0.1 --output "${work}/cube.svp1"
+          "${cli}" mesh --input "${work}/scene.svp1" --mode greedy
+          "${cli}" mesh --input "${work}/scene.svp1" --mode surfacenets
+          "${cli}" bench
+          rm -rf "${work}"
+
+      - name: C99 FFI dynamic link smoke test
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP:-/tmp}/subvoxelpack-ci-c-smoke"
+          rm -rf "${work}"
+          mkdir -p "${work}/lib"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          major="${ver%%.*}"
+          soname="$(readelf -d "${RELEASE_BIN_DIR}/libsub_voxelpack.so" | awk '/\(SONAME\)/ && !s { gsub(/^\[|\]$/, "", $NF); s = $NF } END { print s }')"
+          test "${soname}" = "libsub_voxelpack.so.${major}"
+          cp "${RELEASE_BIN_DIR}/libsub_voxelpack.so" "${work}/lib/libsub_voxelpack.so.${ver}"
+          ln -s "libsub_voxelpack.so.${ver}" "${work}/lib/libsub_voxelpack.so.${major}"
+          ln -s "libsub_voxelpack.so.${major}" "${work}/lib/libsub_voxelpack.so"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-voxelpack-ffi/include \
+            -L"${work}/lib" \
+            -Wl,-rpath,"${work}/lib" \
+            -lsub_voxelpack -lm \
+            -o "${work}/smoke_c_ffi"
+          "${work}/smoke_c_ffi"
+          rm -rf "${work}"
+
+      - name: Build and verify Debian packages
+        run: |
+          set -euo pipefail
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          major="${ver%%.*}"
+          arch="$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)"
+          multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+          work="${RUNNER_TEMP:-/tmp}/subvoxelpack-ci-deb"
+          rm -rf "${work}"
+          mkdir -p "${work}/dist" "${work}/sysroot"
+          packaging/build-debs.sh \
+            --out-dir "${work}/dist" \
+            --bin-dir "${RELEASE_BIN_DIR}" \
+            --version "${ver}" \
+            --arch "${arch}" \
+            --multiarch "${multiarch}"
+          for pkg in \
+            "sub-voxelpack_${ver}-1_${arch}.deb" \
+            "libsubvoxelpack${major}_${ver}-1_${arch}.deb" \
+            "libsubvoxelpack-dev_${ver}-1_${arch}.deb"; do
+            test -f "${work}/dist/${pkg}"
+            dpkg-deb -I "${work}/dist/${pkg}"
+            dpkg-deb -c "${work}/dist/${pkg}"
+          done
+          (cd "${work}/dist" && sha256sum -c SHA256SUMS)
+
+          dpkg-deb -x "${work}/dist/libsubvoxelpack${major}_${ver}-1_${arch}.deb" "${work}/sysroot"
+          dpkg-deb -x "${work}/dist/libsubvoxelpack-dev_${ver}-1_${arch}.deb" "${work}/sysroot"
+          packaged_so="${work}/sysroot/usr/lib/${multiarch}/libsub_voxelpack.so.${ver}"
+          packaged_soname="$(readelf -d "${packaged_so}" | awk '/\(SONAME\)/ && !s { gsub(/^\[|\]$/, "", $NF); s = $NF } END { print s }')"
+          test "${packaged_soname}" = "libsub_voxelpack.so.${major}"
+          test -f "${work}/sysroot/usr/include/sub_voxelpack.h"
+          test -f "${work}/sysroot/usr/lib/${multiarch}/pkgconfig/sub-voxelpack.pc"
+
+          if command -v pkg-config >/dev/null 2>&1; then
+            export PKG_CONFIG_PATH="${work}/sysroot/usr/lib/${multiarch}/pkgconfig"
+            pkg_ver="$(pkg-config --modversion sub-voxelpack)"
+            test "${pkg_ver}" = "${ver}"
+            cflags="$(pkg-config --define-variable=prefix="${work}/sysroot/usr" --cflags sub-voxelpack)"
+            libs="$(pkg-config --define-variable=prefix="${work}/sysroot/usr" --libs sub-voxelpack)"
+            # shellcheck disable=SC2086
+            cc -std=c99 -Wall -Wextra -Werror -pedantic \
+              packaging/smoke_c_ffi.c \
+              ${cflags} ${libs} -lm \
+              -Wl,-rpath,"${work}/sysroot/usr/lib/${multiarch}" \
+              -o "${work}/smoke_c_ffi_deb"
+            "${work}/smoke_c_ffi_deb"
+          fi
+          rm -rf "${work}"

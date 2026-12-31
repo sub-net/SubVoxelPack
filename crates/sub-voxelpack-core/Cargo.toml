@@ -1,0 +1,26 @@
+[package]
+name = "sub-voxelpack-core"
+description = "SubVoxelPack: no_std + alloc sparse multi-material SVDAG/brick voxel codec, Antipodal GWN voxelizer, Surface Nets and greedy meshers, and Recoil rANS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "svdag", "gwn", "surfacenets", "no-std"]
+categories = ["algorithms", "graphics", "compression", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+std = []
+simd = []
+parallel = ["std", "dep:rayon"]
+
+[dependencies]
+libm = "0.2"
+rayon = { version = "1.10", optional = true }

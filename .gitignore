@@ -1,0 +1,5 @@
+/target
+*.profraw
+*.profdata
+*.deb
+SHA256SUMS

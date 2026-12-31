@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-voxelpack
+Description: SubVoxelPack C99 multi-material SVDAG voxel codec, Antipodal GWN voxelizer, and Surface Nets mesher
+URL: https://git.exil.es/algo/SubVoxelPack
+Version: @VERSION@
+Libs: -L${libdir} -lsub_voxelpack
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

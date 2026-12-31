@@ -1,0 +1,21 @@
+[package]
+name = "sub-voxelpack-wgpu"
+description = "Portable baseline wgpu WGSL brick raymarcher for SubVoxelPack (naga Capabilities::empty)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "svdag", "wgpu", "wgsl", "raymarch"]
+categories = ["graphics", "rendering", "algorithms"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-voxelpack-core = { path = "../sub-voxelpack-core", default-features = false }
+wgpu = "24"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+sub-voxelpack-core = { path = "../sub-voxelpack-core", features = ["std"] }

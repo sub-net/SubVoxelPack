@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-voxelpack-core",
+    "crates/sub-voxelpack-wgpu",
+    "crates/sub-voxelpack-cli",
+    "crates/sub-voxelpack-ffi",
+    "crates/sub-voxelpack-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license-file = "LICENSE"
+repository = "https://git.exil.es/algo/SubVoxelPack"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubVoxelPack contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# CLI-only PGO profile: fat LTO + panic=abort. Do not use for `sub-voxelpack-ffi`,
+# which relies on `std::panic::catch_unwind` across C99 FFI boundaries.
+[profile.release-pgo]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
