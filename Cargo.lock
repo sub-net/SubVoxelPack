@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "sub-voxelpack-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-voxelpack-core",
  "sub-voxelpack-wgpu",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "sub-voxelpack-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
  "rayon",
@@ -786,14 +786,14 @@ dependencies = [
 
 [[package]]
 name = "sub-voxelpack-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-voxelpack-core",
 ]
 
 [[package]]
 name = "sub-voxelpack-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-voxelpack-core",
  "wasm-bindgen",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "sub-voxelpack-wgpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "naga",
