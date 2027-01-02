@@ -36,7 +36,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let u = ((f32(gid.x) + 0.5) / f32(cam.width) * 2.0 - 1.0) * cam.tan_half_fov;
     let v = (1.0 - (f32(gid.y) + 0.5) / f32(cam.height) * 2.0) * cam.tan_half_fov;
-    let dir = normalize(cam.forward + cam.right * u + cam.up * v);
+    let ray_dir = cam.forward + cam.right * u + cam.up * v;
+    let ray_len = length(ray_dir);
+    if (ray_len <= 1e-12) {
+        out_rgba[gid.y * cam.width + gid.x] = 0xFF1A1008u;
+        return;
+    }
+    let dir = ray_dir / ray_len;
 
     var closest = cam.max_dist / cam.voxel_size;
     var color = 0xFF1A1008u;
@@ -260,6 +266,24 @@ impl BrickRaymarcher {
         mut cam: GpuCamera,
         out_rgba_buf: &wgpu::Buffer,
     ) {
+        if cam.width == 0 || cam.height == 0 {
+            return;
+        }
+        let Some(required_bytes) = u64::from(cam.width)
+            .checked_mul(u64::from(cam.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return;
+        };
+        if out_rgba_buf.size() < required_bytes {
+            return;
+        }
+        let wg_x = cam.width.div_ceil(8);
+        let wg_y = cam.height.div_ceil(8);
+        let max_wg = device.limits().max_compute_workgroups_per_dimension;
+        if wg_x > max_wg || wg_y > max_wg {
+            return;
+        }
         cam.brick_edge = self.brick_edge;
         cam.voxel_size = self.voxel_size;
         cam.brick_count = self.brick_count;
@@ -302,7 +326,7 @@ impl BrickRaymarcher {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(cam.width.div_ceil(8), cam.height.div_ceil(8), 1);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
     }
 }
 

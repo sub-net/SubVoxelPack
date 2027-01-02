@@ -101,7 +101,12 @@ pub struct AntipodalGwnMesh {
 impl AntipodalGwnMesh {
     /// Build an Antipodal GWN accelerator from unindexed triangles, welding seams within `weld_eps_m`.
     pub fn from_triangles(tris: &[[[f32; 3]; 3]], weld_eps_m: f32) -> Self {
-        let eps = f64::from(weld_eps_m).clamp(1e-7, 1e-2);
+        let raw_eps = f64::from(weld_eps_m);
+        let eps = if raw_eps.is_finite() {
+            raw_eps.clamp(1e-7, 1e-2)
+        } else {
+            1e-4
+        };
         let inv_eps = 1.0 / eps;
         let quant = |p: DVec3| -> [i64; 3] {
             [

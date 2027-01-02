@@ -75,6 +75,56 @@ fn arg_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     None
 }
 
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::path::Path;
+    let target = Path::new(path);
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| format!("invalid output path {path}"))?;
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp = None;
+    for attempt in 0..16u32 {
+        let cand = parent.join(format!(
+            ".{}.tmp.{pid}.{stamp}.{attempt}",
+            file_name.to_string_lossy()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => {
+                tmp = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("write {path}: {e}")),
+        }
+    }
+    let (tmp_path, mut file) =
+        tmp.ok_or_else(|| format!("failed to allocate temp file for {path}"))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write {path}: {e}"));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write {path}: {e}"));
+    }
+    Ok(())
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let grid = if let Some(in_vox) = arg_val(args, "--input") {
         let bytes = fs::read(in_vox).map_err(|e| format!("read {in_vox}: {e}"))?;
@@ -88,7 +138,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     };
     let wire = encode_svp1(&grid, &EncodeOptions::default()).map_err(|e| e.to_string())?;
     if let Some(out) = arg_val(args, "--output") {
-        fs::write(out, &wire).map_err(|e| format!("write {out}: {e}"))?;
+        write_atomic(out, &wire)?;
         println!(
             "packed {} bytes to {out} ({} bricks, {} DAG nodes)",
             wire.len(),
@@ -137,7 +187,7 @@ fn cmd_voxelize(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let wire = encode_svp1(&grid, &EncodeOptions::default()).map_err(|e| e.to_string())?;
     if let Some(out) = arg_val(args, "--output") {
-        fs::write(out, &wire).map_err(|e| format!("write {out}: {e}"))?;
+        write_atomic(out, &wire)?;
     }
     println!(
         "voxelized {} bytes ({} bricks, {} open edges)",
